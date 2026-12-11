@@ -16,7 +16,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-REPO_SLUG="${AGENT_MEMORY_REPO:-osamakhan02/agent-memory-kit}"
+REPO_SLUG="${AGENT_MEMORY_REPO:-okhan02/agent-memory-kit}"
 REF="${AGENT_MEMORY_REF:-main}"
 RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}/${REF}"
 MEM_ROOT="${HOME}/.agent-memory"

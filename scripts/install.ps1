@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoSlug = if ($env:AGENT_MEMORY_REPO) { $env:AGENT_MEMORY_REPO } else { "osamakhan02/agent-memory-kit" }
+$RepoSlug = if ($env:AGENT_MEMORY_REPO) { $env:AGENT_MEMORY_REPO } else { "okhan02/agent-memory-kit" }
 $Ref = if ($env:AGENT_MEMORY_REF) { $env:AGENT_MEMORY_REF } else { "main" }
 $RawBase = "https://raw.githubusercontent.com/$RepoSlug/$Ref"
 $HomeDir = [Environment]::GetFolderPath("UserProfile")
