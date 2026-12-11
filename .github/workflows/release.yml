@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync templates into packages
+        run: |
+          rm -rf packages/npm/templates packages/python/src/agent_memory_kit/templates
+          cp -r templates packages/npm/templates
+          cp -r templates packages/python/src/agent_memory_kit/templates
+
+      - name: Setup Node & Python
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build npm tarball & Python dists
+        run: |
+          (cd packages/npm && npm pack)
+          python -m pip install --upgrade build
+          (cd packages/python && python -m build)
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            packages/npm/*.tgz
+            packages/python/dist/*
+            scripts/install.sh
+            scripts/install.ps1

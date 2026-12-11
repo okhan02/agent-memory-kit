@@ -1,0 +1,18 @@
+{
+  "name": "@osamakhan02/agent-memory-kit",
+  "version": "0.1.1",
+  "description": "Autonomous, cross-agent error memory setup and CLI sync tool for ~/.agent-memory/",
+  "type": "module",
+  "bin": {
+    "agent-memory": "bin/cli.js"
+  },
+  "files": [
+    "bin/",
+    "templates/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
