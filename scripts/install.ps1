@@ -55,7 +55,7 @@ function Invoke-SyncHooks {
       if ($CreateDirs) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
       else { continue }
     }
-    $existing = if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Raw } else { "" }
+    $existing = if (Test-Path -LiteralPath $file) { ([string](Get-Content -LiteralPath $file -Raw)) + "" } else { "" }
     $cleaned = ([regex]::Replace($existing, $HookPattern, "`n`n")).Trim()
     $next = if ($cleaned) { "$hookBlock`n`n$cleaned`n" } else { "$hookBlock`n" }
     Set-Content -LiteralPath $file -Value $next -Encoding UTF8
@@ -66,7 +66,7 @@ function Invoke-SyncHooks {
 function Invoke-UninstallHooks {
   foreach ($file in ($Targets | Select-Object -Unique)) {
     if (-not (Test-Path -LiteralPath $file)) { continue }
-    $existing = Get-Content -LiteralPath $file -Raw
+    $existing = ([string](Get-Content -LiteralPath $file -Raw)) + ""
     $cleaned = ([regex]::Replace($existing, $HookPattern, "`n`n")).Trim()
     if ($cleaned -ne $existing.Trim()) {
       $out = if ($cleaned) { "$cleaned`n" } else { "" }
@@ -85,7 +85,7 @@ function Invoke-ShowStatus {
   Write-Output "Memory store exists: $exists ($MemRoot)"
   foreach ($file in ($Targets | Select-Object -Unique)) {
     if (-not (Test-Path -LiteralPath $file)) { continue }
-    $content = Get-Content -LiteralPath $file -Raw
+    $content = ([string](Get-Content -LiteralPath $file -Raw)) + ""
     $hooked = $content.Contains($StartMarker) -and $content.Contains($EndMarker)
     $tag = if ($hooked) { "HOOKED" } else { "PLAIN " }
     Write-Output "[$tag] $file"

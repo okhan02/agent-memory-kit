@@ -107,6 +107,6 @@ The memory store uses local Markdown files. [Full protocol on GitHub](https://gi
 
 The canonical protocol, hook, and memory-store README live in `templates/`. The npm and Python packages bundle copies in their respective package directories. The standalone installers live in `scripts/`. [GitHub repository](https://github.com/okhan02/agent-memory-kit) · [Contributing guide](https://github.com/okhan02/agent-memory-kit/blob/main/CONTRIBUTING.md)
 
-Pushing a tag matching `v*` runs the release workflow. It copies the canonical templates into the packages, builds the npm tarball and Python distributions, and attaches those artifacts and both standalone installers to a GitHub Release. Publishing to npm and PyPI is a separate step. [Release workflow](https://github.com/okhan02/agent-memory-kit/blob/main/.github/workflows/release.yml)
+Pushing a tag matching `v*` runs the release workflow. It checks the tag against both package versions and verifies that the packaged templates match the canonical copies. It builds the npm and Python distributions, attaches them and both standalone installers to a GitHub Release, then publishes to npm and PyPI using Trusted Publishing. [Release workflow](https://github.com/okhan02/agent-memory-kit/blob/main/.github/workflows/release.yml)
 
 The kit is licensed under MIT. [License](https://github.com/okhan02/agent-memory-kit/blob/main/LICENSE)
