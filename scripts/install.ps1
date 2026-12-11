@@ -40,12 +40,14 @@ function Invoke-InitStore {
   Ensure-Template "MEMORY_PROTOCOL.md" (Join-Path $MemRoot "MEMORY_PROTOCOL.md")
   $idx = Join-Path $MemRoot "_global\index.md"
   if (-not (Test-Path -LiteralPath $idx)) {
-    Set-Content -LiteralPath $idx -Value "# Global Error Index`n# Format: ID | keywords | short symptom`n" -Encoding UTF8
+    Set-Content -LiteralPath $idx -Value "# Global Error Index`n# Format: ID | Tool/Code | Keywords | Short Symptom`n" -Encoding UTF8
   }
 }
 
 function Invoke-SyncHooks {
   Invoke-InitStore
+  Set-Content -LiteralPath (Join-Path $MemRoot "README.md") -Value ((Invoke-RestMethod -Uri "$RawBase/templates/README.md" -UseBasicParsing).Trim() + "`n") -Encoding UTF8
+  Set-Content -LiteralPath (Join-Path $MemRoot "MEMORY_PROTOCOL.md") -Value ((Invoke-RestMethod -Uri "$RawBase/templates/MEMORY_PROTOCOL.md" -UseBasicParsing).Trim() + "`n") -Encoding UTF8
   $hookBlock = (Invoke-RestMethod -Uri "$RawBase/templates/hook-block.md" -UseBasicParsing).Trim()
   foreach ($file in ($Targets | Select-Object -Unique)) {
     $parent = Split-Path -Parent $file

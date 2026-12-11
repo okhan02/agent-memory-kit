@@ -52,22 +52,41 @@ init_store() {
   fetch_template "README.md" "${MEM_ROOT}/README.md"
   fetch_template "MEMORY_PROTOCOL.md" "${MEM_ROOT}/MEMORY_PROTOCOL.md"
   if [[ ! -f "${MEM_ROOT}/_global/index.md" ]]; then
-    printf '# Global Error Index\n# Format: ID | keywords | short symptom\n' > "${MEM_ROOT}/_global/index.md"
+    printf '# Global Error Index\n# Format: ID | Tool/Code | Keywords | Short Symptom\n' > "${MEM_ROOT}/_global/index.md"
   fi
 }
 
 strip_hook_file() {
   local file="$1"
   [[ -f "$file" ]] || return 0
-  awk -v s="$START_MARKER" -v e="$END_MARKER" '
-    $0 == s { skip = 1; next }
-    $0 == e { skip = 0; next }
-    !skip { print }
-  ' "$file" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+  # Keep original line endings when Git Bash uses Windows awk.
+  awk -v BINMODE=3 -v s="$START_MARKER" -v e="$END_MARKER" '
+    function flush_pending(    i) {
+      for (i = 1; i <= count; i++) print pending[i]
+    }
+    {
+      marker = $0
+      sub(/\r$/, "", marker)
+      if (marker == s) {
+        flush_pending()
+        pending[1] = $0
+        count = 1
+      } else if (marker == e && count) {
+        count = 0
+      } else if (count) {
+        pending[++count] = $0
+      } else {
+        print
+      }
+    }
+    END { flush_pending() }
+  ' "$file"
 }
 
 sync_all() {
   init_store
+  curl -fsSL "${RAW_BASE}/templates/README.md" -o "${MEM_ROOT}/README.md"
+  curl -fsSL "${RAW_BASE}/templates/MEMORY_PROTOCOL.md" -o "${MEM_ROOT}/MEMORY_PROTOCOL.md"
   local hook_file="${fetch_tmp}/hook-block.md"
   curl -fsSL "${RAW_BASE}/templates/hook-block.md" -o "$hook_file"
   for target in "${TARGETS[@]}"; do

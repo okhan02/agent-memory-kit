@@ -1,15 +1,37 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-error-memory-kit"
-version = "0.1.0"
-description = "Autonomous, cross-agent error memory setup and CLI sync tool for ~/.agent-memory/"
+version = "0.2.2"
+description = "Zero-dependency CLI for autonomous cross-agent error memory at ~/.agent-memory/"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
+authors = [{ name = "Osama Khan" }]
+keywords = [
+    "ai-agents",
+    "coding-agents",
+    "error-memory",
+    "cli",
+    "developer-tools",
+]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development",
+    "Topic :: Utilities",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/okhan02/agent-memory-kit#readme"
+Repository = "https://github.com/okhan02/agent-memory-kit"
+Issues = "https://github.com/okhan02/agent-memory-kit/issues"
 
 [project.scripts]
 agent-memory = "agent_memory_kit.cli:main"

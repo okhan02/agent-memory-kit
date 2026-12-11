@@ -45,10 +45,12 @@ def init_memory(memory_root: Path) -> None:
     (memory_root / "_global" / "cases").mkdir(parents=True, exist_ok=True)
     write_if_missing(memory_root / "README.md", read_template("README.md"))
     write_if_missing(memory_root / "MEMORY_PROTOCOL.md", read_template("MEMORY_PROTOCOL.md"))
-    write_if_missing(memory_root / "_global" / "index.md", "# Global Error Index\n# Format: ID | keywords | short symptom")
+    write_if_missing(memory_root / "_global" / "index.md", "# Global Error Index\n# Format: ID | Tool/Code | Keywords | Short Symptom")
 
 def sync_hooks(memory_root: Path, targets: list[Path], create_dirs: bool) -> None:
     init_memory(memory_root)
+    (memory_root / "README.md").write_text(read_template("README.md") + "\n", encoding="utf-8")
+    (memory_root / "MEMORY_PROTOCOL.md").write_text(read_template("MEMORY_PROTOCOL.md") + "\n", encoding="utf-8")
     hook_block = read_template("hook-block.md")
     for file_path in targets:
         if not file_path.parent.exists():

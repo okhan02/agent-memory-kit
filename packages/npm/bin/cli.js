@@ -12,6 +12,7 @@ const GLOBAL_CASES_DIR = path.join(MEMORY_ROOT, '_global', 'cases');
 
 const START_MARKER = '<!-- AGENT-MEMORY:START -->';
 const END_MARKER = '<!-- AGENT-MEMORY:END -->';
+const HELP_FLAGS = new Set(['--help', '-h']);
 const HOOK_REGEX = new RegExp(
   `\\s*${escapeRegExp(START_MARKER)}[\\s\\S]*?${escapeRegExp(END_MARKER)}\\s*`,
   'g'
@@ -45,7 +46,8 @@ function expandHome(targetPath) {
 }
 
 function parseArgs(argv) {
-  const [command = 'help', ...rest] = argv;
+  const [firstArg = 'help', ...rest] = argv;
+  let command = HELP_FLAGS.has(firstArg) ? 'help' : firstArg;
   const extraPaths = [];
   let purgeMemory = false;
   let createMissingParents = false;
@@ -55,6 +57,8 @@ function parseArgs(argv) {
     if (arg === '--path' && rest[i + 1]) {
       extraPaths.push(path.resolve(expandHome(rest[i + 1])));
       i += 1;
+    } else if (HELP_FLAGS.has(arg)) {
+      command = 'help';
     } else if (arg === '--purge') {
       purgeMemory = true;
     } else if (arg === '--create-dirs') {
@@ -84,12 +88,14 @@ function initMemory() {
   );
   writeIfMissing(
     path.join(MEMORY_ROOT, '_global', 'index.md'),
-    '# Global Error Index\n# Format: ID | keywords | short symptom'
+    '# Global Error Index\n# Format: ID | Tool/Code | Keywords | Short Symptom'
   );
 }
 
 function syncHooks({ extraPaths, createMissingParents }) {
   initMemory();
+  fs.writeFileSync(path.join(MEMORY_ROOT, 'README.md'), readTemplate('README.md') + '\n', 'utf8');
+  fs.writeFileSync(path.join(MEMORY_ROOT, 'MEMORY_PROTOCOL.md'), readTemplate('MEMORY_PROTOCOL.md') + '\n', 'utf8');
   const hookBlock = readTemplate('hook-block.md');
   const targets = [...new Set([...DEFAULT_TARGETS, ...extraPaths])];
 
@@ -148,10 +154,11 @@ function showStatus({ extraPaths }) {
 
 function printHelp() {
   console.log(`Usage:
-  agent-memory init [--path <config-file>]
+  agent-memory init
   agent-memory sync [--path <config-file>] [--create-dirs]
   agent-memory status [--path <config-file>]
-  agent-memory uninstall [--path <config-file>] [--purge]`);
+  agent-memory uninstall [--path <config-file>] [--purge]
+  agent-memory help | --help | -h`);
 }
 
 const options = parseArgs(process.argv.slice(2));

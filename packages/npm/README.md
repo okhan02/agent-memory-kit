@@ -1,57 +1,48 @@
-# Agent Memory Kit
+# Agent Memory Kit for npm
 
-`@osamakhan02/agent-memory-kit` is a zero-dependency CLI that sets up a local error-memory store and connects it to supported coding-agent configuration files. Agents can look up previously verified fixes before retrying known errors and record new verified fixes for future work.
+Zero-dependency, cross-agent autonomous error memory at `~/.agent-memory/` with **0 idle token cost**. Coding agents can recall verified fixes after errors and save qualifying fixes for future work.
 
-The store lives at `~/.agent-memory/`. It stays on your computer; this package does not send it to a remote service. There is no background process or idle token cost.
-
-Requires Node.js 18 or newer.
+The npm package is `@osamakhan02/agent-memory-kit`. It requires Node.js 18 or newer and provides the `agent-memory` command.
 
 ## Quickstart
 
-Run with `npx` without installing globally:
+Use npx to run the CLI on demand.
 
 ```sh
-npx --yes @osamakhan02/agent-memory-kit@latest sync
-npx --yes @osamakhan02/agent-memory-kit@latest status
+npx --yes --package @osamakhan02/agent-memory-kit agent-memory sync
+npx --yes --package @osamakhan02/agent-memory-kit agent-memory status
 ```
 
-Or install the CLI globally:
+To keep `agent-memory` on your PATH, install it globally with npm.
 
 ```sh
-npm i -g @osamakhan02/agent-memory-kit
+npm install --global @osamakhan02/agent-memory-kit
 agent-memory sync
 agent-memory status
 ```
 
-By default, `sync` updates target files whose parent directories already exist. Add `--create-dirs` if you want it to create missing parent directories.
+## Commands and flags
 
-## Commands
+The Node and Python CLIs default to `help` when run without a command. The Bash installer accepts a positional command. The PowerShell installer uses `-Command <command>`. Both standalone installers default to `sync`.
 
-```text
-agent-memory init
-agent-memory sync [--path <config-file>] [--create-dirs]
-agent-memory status [--path <config-file>]
-agent-memory uninstall [--path <config-file>] [--purge]
-```
-
-| Command | What it does |
+| Command | Effect |
 | --- | --- |
-| `init` | Creates the memory store structure and starter files. Existing README, protocol, and global index files are preserved. Does not change agent configuration files. |
-| `sync` | Initializes the store, then installs or refreshes the managed hook in the default targets and any extra paths. |
-| `status` | Reports whether the store exists and shows hook status for existing default and extra target files. |
-| `uninstall` | Removes the managed hook from default and extra target files. Add `--purge` to also recursively delete the entire `~/.agent-memory/` store, including user-created cases. |
+| `init` | Initialize `~/.agent-memory/` with a README, protocol, and global index and cases directory. Existing files are preserved. |
+| `sync` | Initialize the store and refresh its `MEMORY_PROTOCOL.md`, `README.md`, and managed agent hook blocks. Existing `index.md` and `cases/*.md` files are preserved. |
+| `status` | Show whether the store exists and report hook status for existing target files. |
+| `uninstall` | Remove managed hook blocks. The local store is kept by default. |
+| `help` | Print usage. Use `agent-memory help`, `bash scripts/install.sh help`, or `.\scripts\install.ps1 -Command help`. |
 
-### Flags
+| Node, Python, and Bash | PowerShell | Applies to | Effect |
+| --- | --- | --- | --- |
+| `--path <config-file>` | `-ExtraPaths <path[]>` | `sync`, `status`, `uninstall` | Add to the default config targets. Repeat `--path` per file or pass an array to `-ExtraPaths`. |
+| `--create-dirs` | `-CreateDirs` | `sync` | Create missing target parent directories. By default, `sync` skips targets whose parent directories are missing. |
+| `--purge` | `-Purge` | `uninstall` | Recursively delete `~/.agent-memory/`, including all saved global and project cases. |
+| `--help`, `-h` (Node and Python) | `-Command help` | Help | Print usage and exit successfully. |
 
-| Flag | Applies to | Behavior |
-| --- | --- | --- |
-| `--path <config-file>` | `sync`, `status`, `uninstall` | Adds a configuration file to the default targets. Repeat the flag for multiple files. Paths beginning with `~/` or `~\\` are expanded to your home directory. |
-| `--create-dirs` | `sync` | Creates missing parent directories for target files. Without it, targets whose parent directory is missing are skipped. |
-| `--purge` | `uninstall` | Recursively deletes all of `~/.agent-memory/`, including project and global cases. Use only if you intend to remove the complete store. |
+The managed hook is enclosed by `<!-- AGENT-MEMORY:START -->` and `<!-- AGENT-MEMORY:END -->`.
 
 ## Default agent configuration targets
-
-`sync`, `status`, and `uninstall` use these user-level files by default:
 
 | Agent | Configuration file |
 | --- | --- |
@@ -64,24 +55,17 @@ agent-memory uninstall [--path <config-file>] [--purge]
 | Pi | `~/.pi/agent/AGENTS.md` |
 | Windsurf | `~/.codeium/windsurf/memories/global_rules.md` |
 
-The hook is enclosed by `<!-- AGENT-MEMORY:START -->` and `<!-- AGENT-MEMORY:END -->`. Each `sync` replaces the existing managed block with the current template, then places it before the remaining file content. Repeating `sync` does not accumulate duplicate managed blocks. `uninstall` removes the marked block and retains the surrounding content.
+## Error-memory protocol v2
 
-## Memory store layout
+- **Recall on demand.** After an error, search the project and global indexes by tool, error code, or keyword before retrying or searching the web. Read the matching case file.
+- **Four-column index.** Each `index.md` row follows `ID | Tool/Code | Keywords | Short Symptom`. New cases use collision-resistant `E-<4hex>` IDs such as `E-7f3a`. Lookup still accepts legacy IDs such as `E001`.
+- **Objective logging threshold.** Log a verified fix after two or more failed attempts (`>= 2`), a config, dependency, flag, or environment change, a docs lookup or web search, or a user correction. Skip expected nonzero exits such as `rg` or `grep` exit `1` for no matches, one-off typos fixed immediately, transient network drops, API rate limits, and unverified guesses.
+- **Self-healing cases.** Each case records `Env:`, a `Verify:` check, and an optional `Avoid:` note. If a recalled fix fails verification, solve it afresh, verify the new fix, and overwrite the case with the updated fix and environment.
+- **Mandatory redaction.** Before writing, replace secrets and credentials with placeholders such as `<SECRET>` and `<TOKEN>`, and replace absolute local paths with `~` or `<REPO>`.
+- **Scope routing.** Use `_global/` for OS, shell, CLI, tool, runtime, environment, sandbox, and scratch-folder issues. Use `<project-slug>/` for repository-specific cases. Derive the slug from the lowercase, hyphenated Git root basename or the current directory outside Git. For generic names such as `app` or `src`, use `<parent>-<basename>`.
 
-```text
-~/.agent-memory/
-├── README.md
-├── MEMORY_PROTOCOL.md
-├── _global/
-│   ├── index.md
-│   └── cases/
-└── <project-slug>/
-    ├── index.md
-    └── cases/
-```
+The memory store uses local Markdown files. [Full protocol on GitHub](https://github.com/okhan02/agent-memory-kit/blob/main/templates/MEMORY_PROTOCOL.md)
 
-`_global/` is for fixes that apply across projects, such as operating system, shell, and CLI issues. `<project-slug>/` holds cases for one repository or project. The CLI initializes the global structure; the installed protocol describes how agents create and maintain project-specific indexes and cases as needed.
+## Project links
 
-## Repository
-
-See the [Agent Memory Kit GitHub repository](https://github.com/okhan02/agent-memory-kit) for the main project documentation, source, and other installation options.
+[GitHub repository and standalone quickstart](https://github.com/okhan02/agent-memory-kit) · [Python package instructions](https://github.com/okhan02/agent-memory-kit/tree/main/packages/python) · [Issues](https://github.com/okhan02/agent-memory-kit/issues)
