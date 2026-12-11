@@ -2,6 +2,7 @@
   "name": "@osamakhan02/agent-memory-kit",
   "version": "0.1.1",
   "description": "Autonomous, cross-agent error memory setup and CLI sync tool for ~/.agent-memory/",
+  "author": "Osama Khan (https://github.com/okhan02)",
   "type": "module",
   "bin": {
     "agent-memory": "bin/cli.js"
@@ -14,5 +15,26 @@
   "engines": {
     "node": ">=18"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/okhan02/agent-memory-kit.git",
+    "directory": "packages/npm"
+  },
+  "homepage": "https://github.com/okhan02/agent-memory-kit#readme",
+  "bugs": {
+    "url": "https://github.com/okhan02/agent-memory-kit/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "coding-agents",
+    "error-memory",
+    "cli",
+    "codex",
+    "claude-code",
+    "gemini-cli",
+    "opencode",
+    "windsurf",
+    "developer-tools"
+  ]
 }
