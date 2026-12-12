@@ -1,6 +1,6 @@
 {
   "name": "@osamakhan02/agent-memory-kit",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Zero-dependency CLI for autonomous cross-agent error memory at ~/.agent-memory/",
   "author": "Osama Khan (https://github.com/okhan02)",
   "type": "module",

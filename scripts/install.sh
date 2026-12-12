@@ -56,31 +56,76 @@ init_store() {
   fi
 }
 
-strip_hook_file() {
+render_hook_file() {
   local file="$1"
-  [[ -f "$file" ]] || return 0
-  # Keep original line endings when Git Bash uses Windows awk.
-  awk -v BINMODE=3 -v s="$START_MARKER" -v e="$END_MARKER" '
-    function flush_pending(    i) {
-      for (i = 1; i <= count; i++) print pending[i]
-    }
-    {
-      marker = $0
-      sub(/\r$/, "", marker)
-      if (marker == s) {
-        flush_pending()
-        pending[1] = $0
-        count = 1
-      } else if (marker == e && count) {
-        count = 0
-      } else if (count) {
-        pending[++count] = $0
-      } else {
-        print
+  local hook_file="$2"
+  local final_eol=""
+  if [[ -f "$file" ]]; then
+    if IFS= read -r _ < <(tail -c 1 "$file"); then final_eol=$'\n'; fi
+  else
+    file=/dev/null
+  fi
+
+  # Delay each record so the final record can retain an absent newline.
+  LC_ALL=C AGENT_MEMORY_HOOK_FILE="$hook_file" awk -v BINMODE=3 \
+    -v s="$START_MARKER" -v e="$END_MARKER" -v final_eol="$final_eol" '
+    function capture(line, eol) {
+      raw[++count] = line eol
+      if (eol == "\n") sub(/\r$/, "", line)
+      if (line == s) {
+        if (start && !first_unmatched) first_unmatched = start
+        start = count
+      } else if (line == e) {
+        if (start) {
+          paired_end[start] = count
+          start = 0
+        } else {
+          last_stray = count
+        }
       }
     }
-    END { flush_pending() }
-  ' "$file"
+    NR == 1 {
+      bom = sprintf("%c%c%c", 239, 187, 191)
+      if (substr($0, 1, 3) == bom) {
+        printf "%s", bom
+        $0 = substr($0, 4)
+      }
+    }
+    NR > 1 { capture(previous, "\n") }
+    { previous = $0 }
+    END {
+      if (NR) capture(previous, final_eol)
+      hook = ENVIRON["AGENT_MEMORY_HOOK_FILE"]
+      if (hook != "") {
+        while ((result = (getline line < hook)) > 0) {
+          sub(/\r$/, "", line)
+          # Keep interior blank lines, leaving the managed separator to rendering.
+          if (line ~ /^[ \t]*$/) {
+            if (hook_started) blanks = blanks line "\n"
+          } else {
+            printf "%s%s\n", blanks, line
+            blanks = ""
+            hook_started = 1
+          }
+        }
+        if (result < 0) exit 1
+        close(hook)
+        separator = hook_started
+      }
+      for (i = 1; i <= count; i++) {
+        # Keep pairs that shield an unmatched start from a later unmatched end.
+        if ((i in paired_end) && !(first_unmatched && first_unmatched < i && i < last_stray)) {
+          block_start = i
+          i = paired_end[i]
+          if (block_start == 1 && raw[i + 1] ~ /^\r?\n$/) i++
+        } else if (raw[i] != "") {
+          if (separator) print ""
+          separator = 0
+          printf "%s", raw[i]
+        }
+      }
+    }
+  ' < "$file"
 }
 
 sync_all() {
@@ -88,6 +133,7 @@ sync_all() {
   curl -fsSL "${RAW_BASE}/templates/README.md" -o "${MEM_ROOT}/README.md"
   curl -fsSL "${RAW_BASE}/templates/MEMORY_PROTOCOL.md" -o "${MEM_ROOT}/MEMORY_PROTOCOL.md"
   local hook_file="${fetch_tmp}/hook-block.md"
+  local rendered="${fetch_tmp}/rendered.md"
   curl -fsSL "${RAW_BASE}/templates/hook-block.md" -o "$hook_file"
   for target in "${TARGETS[@]}"; do
     local dir
@@ -95,23 +141,21 @@ sync_all() {
     if [[ ! -d "$dir" ]]; then
       if [[ "$CREATE_DIRS" -eq 1 ]]; then mkdir -p "$dir"; else continue; fi
     fi
-    local cleaned
-    cleaned="$(strip_hook_file "$target")"
-    {
-      cat "$hook_file"
-      if [[ -n "$cleaned" ]]; then printf '\n\n%s\n' "$cleaned"; else printf '\n'; fi
-    } > "$target"
+    render_hook_file "$target" "$hook_file" > "$rendered"
+    cat "$rendered" > "$target"
     echo "Synced hook: $target"
   done
 }
 
 uninstall_all() {
+  local rendered="${fetch_tmp}/rendered.md"
   for target in "${TARGETS[@]}"; do
     [[ -f "$target" ]] || continue
-    local cleaned
-    cleaned="$(strip_hook_file "$target")"
-    if [[ -n "$cleaned" ]]; then printf '%s\n' "$cleaned" > "$target"; else : > "$target"; fi
-    echo "Checked/cleaned: $target"
+    render_hook_file "$target" "" > "$rendered"
+    if ! cmp -s "$rendered" "$target"; then
+      cat "$rendered" > "$target"
+      echo "Removed hook from: $target"
+    fi
   done
   if [[ "$PURGE" -eq 1 && -d "$MEM_ROOT" ]]; then
     rm -rf "$MEM_ROOT"
@@ -121,9 +165,11 @@ uninstall_all() {
 
 status_all() {
   echo "Memory store exists: $([[ -d "$MEM_ROOT" ]] && echo true || echo false) (${MEM_ROOT})"
+  local rendered="${fetch_tmp}/rendered.md"
   for target in "${TARGETS[@]}"; do
     [[ -f "$target" ]] || continue
-    if grep -qF "$START_MARKER" "$target" && grep -qF "$END_MARKER" "$target"; then
+    render_hook_file "$target" "" > "$rendered"
+    if ! cmp -s "$rendered" "$target"; then
       echo "[HOOKED] $target"
     else
       echo "[PLAIN ] $target"

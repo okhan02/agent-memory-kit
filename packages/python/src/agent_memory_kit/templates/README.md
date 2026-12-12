@@ -4,7 +4,7 @@ Stores verified, redacted error-and-fix cases across coding agents so repeated f
 
 - `_global/index.md` and `_global/cases/` — cross-project OS, shell, CLI, runtime, and sandbox fixes.
 - `<project-slug>/index.md` and `<project-slug>/cases/` — repo-specific fixes.
-- `MEMORY_PROTOCOL.md` — rules for lazy recall, objective post-fix logging, secret redaction, collision-resistant IDs (`E-<4hex>`), and self-healing case updates.
+- `MEMORY_PROTOCOL.md` — rules for event-driven recall, end-of-task logging, untrusted-data guardrails, secret/PII redaction, collision-checked IDs (`E-<4hex>`), and environment-aware self-healing.
 
 ## Index Format
 `ID | Tool/Code | Keywords | Short Symptom`
