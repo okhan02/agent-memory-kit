@@ -1,3 +1,14 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/okhan02/agent-memory-kit/main/assets/banner-dark.png" alt="Agent Error Memory Kit — Remember the fix. Avoid repeating the error.">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/npm/v/@osamakhan02/agent-memory-kit?style=flat-square&amp;labelColor=001720&amp;color=00E5CC" alt="npm version">
+  <img src="https://img.shields.io/pypi/v/agent-error-memory-kit?style=flat-square&amp;labelColor=001720&amp;color=00C853" alt="PyPI version">
+  <img src="https://img.shields.io/badge/license-MIT-00E5F5?style=flat-square&amp;labelColor=001720" alt="MIT license">
+  <img src="https://img.shields.io/badge/dependencies-0-4ADE35?style=flat-square&amp;labelColor=001720" alt="Zero dependencies">
+</p>
+
 # Agent Memory Kit for Python
 
 Zero-dependency, cross-agent autonomous error memory at `~/.agent-memory/` with **0 idle token cost**. Coding agents can recall verified fixes after errors and save qualifying fixes for future work.
