@@ -29,3 +29,5 @@ Use Deep Midnight Navy for dark backgrounds and Cool Porcelain White for text on
 ## Assets
 
 Use [`assets/banner-dark.png`](../assets/banner-dark.png) as the 21:9 dark-mode header banner.
+Use [`assets/banner-light.png`](../assets/banner-light.png) as the 21:9 light-mode header banner.
+Use [`assets/workflow-dark.png`](../assets/workflow-dark.png) as the 21:9 four-step workflow diagram.

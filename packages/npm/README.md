@@ -15,6 +15,8 @@ Zero-dependency, cross-agent autonomous error memory at `~/.agent-memory/` with 
 
 The npm package is `@osamakhan02/agent-memory-kit`. It requires Node.js 18 or newer and provides the `agent-memory` command.
 
+![How Agent Error Memory Kit Works — 01. Idle Start, 02. Error Hits, 03. Targeted Recall, 04. Verify & Record](https://raw.githubusercontent.com/okhan02/agent-memory-kit/main/assets/workflow-dark.png)
+
 ## Quickstart
 
 Use npx to run the CLI on demand.

@@ -15,6 +15,8 @@ Zero-dependency, cross-agent autonomous error memory at `~/.agent-memory/` with 
 
 The Python package is `agent-error-memory-kit`. It requires Python 3.9 or newer and provides the `agent-memory` command.
 
+![How Agent Error Memory Kit Works — 01. Idle Start, 02. Error Hits, 03. Targeted Recall, 04. Verify & Record](https://raw.githubusercontent.com/okhan02/agent-memory-kit/main/assets/workflow-dark.png)
+
 ## Quickstart
 
 Use pip to install the CLI in your Python environment.

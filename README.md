@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="./assets/banner-dark.png" alt="Agent Error Memory Kit — Remember the fix. Avoid repeating the error.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/banner-light.png">
+    <img alt="Agent Error Memory Kit — Remember the fix. Avoid repeating the error." src="./assets/banner-dark.png">
+  </picture>
 </p>
 
 <p align="center">
@@ -12,6 +16,8 @@
 # Agent Error Memory Kit
 
 Zero-dependency, cross-agent autonomous error memory at `~/.agent-memory/` with **0 idle token cost**. Coding agents can recall verified fixes after errors and save qualifying fixes for future work.
+
+![How Agent Error Memory Kit Works — 01. Idle Start, 02. Error Hits, 03. Targeted Recall, 04. Verify & Record](./assets/workflow-dark.png)
 
 ## Quickstart
 
