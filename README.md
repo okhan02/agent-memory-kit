@@ -17,7 +17,13 @@
 
 Zero-dependency, cross-agent autonomous error memory at `~/.agent-memory/` with **0 idle token cost**. Coding agents can recall verified fixes after errors and save qualifying fixes for future work.
 
-![How Agent Error Memory Kit Works — 01. Idle Start, 02. Error Hits, 03. Targeted Recall, 04. Verify & Record](./assets/workflow-dark.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/workflow-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/workflow-light.png">
+    <img alt="How Agent Error Memory Kit Works — 01. Idle Start, 02. Error Hits, 03. Targeted Recall, 04. Verify & Record" src="./assets/workflow-dark.png">
+  </picture>
+</p>
 
 ## Quickstart
 
