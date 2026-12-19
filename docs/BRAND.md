@@ -32,3 +32,5 @@ Use [`assets/banner-dark.png`](../assets/banner-dark.png) as the 21:9 dark-mode 
 Use [`assets/banner-light.png`](../assets/banner-light.png) as the 21:9 light-mode header banner.
 Use [`assets/workflow-dark.png`](../assets/workflow-dark.png) as the 21:9 four-step workflow diagram.
 Use [`assets/workflow-light.png`](../assets/workflow-light.png) as the 21:9 light-mode four-step workflow diagram.
+Use [`assets/cli-overview-dark.png`](../assets/cli-overview-dark.png) as the 16:9 dark-mode CLI inspection and maintenance overview.
+Use [`assets/cli-overview-light.png`](../assets/cli-overview-light.png) as the 16:9 light-mode CLI inspection and maintenance overview.

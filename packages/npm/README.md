@@ -40,6 +40,10 @@ The Node and Python CLIs default to `help` when run without a command. The Bash 
 
 In v0.3.0, `list`, `search`, `doctor`, and `promote` are available through the Node and Python CLIs. Inspection supports both `E-<4hex>` and legacy IDs such as `E001`, plus both four-column and legacy three-column indexes.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/okhan02/agent-memory-kit/main/assets/cli-overview-dark.png" alt="Agent Memory Kit v0.3.0 — CLI Inspection & Maintenance">
+</p>
+
 | Command | Effect |
 | --- | --- |
 | `init` | Initialize `~/.agent-memory/` with a README, protocol, and global index and cases directory. Existing files are preserved. |
