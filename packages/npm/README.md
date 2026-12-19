@@ -38,17 +38,24 @@ agent-memory status
 
 The Node and Python CLIs default to `help` when run without a command. The Bash installer accepts a positional command. The PowerShell installer uses `-Command <command>`. Both standalone installers default to `sync`.
 
+In v0.3.0, `list`, `search`, `doctor`, and `promote` are available through the Node and Python CLIs. Inspection supports both `E-<4hex>` and legacy IDs such as `E001`, plus both four-column and legacy three-column indexes.
+
 | Command | Effect |
 | --- | --- |
 | `init` | Initialize `~/.agent-memory/` with a README, protocol, and global index and cases directory. Existing files are preserved. |
 | `sync` | Initialize the store and refresh its `MEMORY_PROTOCOL.md`, `README.md`, and managed agent hook blocks. Existing `index.md` and `cases/*.md` files are preserved. |
-| `status` | Show whether the store exists and report hook status for existing target files. |
+| `status [--path <file>]` | Show whether the store exists. The Node and Python CLIs use guarded store reads to count case files per scope, with `_global` first, and mark existing hook targets `[HOOKED]` or `[PLAIN ]`. The standalone installers report store existence and hook status. |
+| `list [--scope <scope>]` | List indexed cases by scope across `_global` and project scopes, or limit output to one scope. An empty or missing store exits `0`. |
+| `search <query> [--scope <scope>]` | Search index rows and case file contents case-insensitively. Results include the scope and an indexed summary or case filename. No matches prints `No matches found` and exits `0`. |
+| `doctor [--path <file>]` | Read-only health check for core store paths, links and junctions, missing or orphaned cases, duplicate IDs, the 20-line case limit, potential redaction issues, and malformed hook markers. Exits `1` if it finds issues. Redaction findings identify the file and line without printing matched secret values. |
+| `promote <project-slug> <ID>` | Move one indexed project case to `_global` using a promotion lock and atomic file writes. If the ID already exists in the global index or cases directory, report a collision-free `E-<4hex>` remap. Duplicate matching source rows or case files cause the command to exit with advice to run `agent-memory doctor` before any files change. |
 | `uninstall` | Remove managed hook blocks. The local store is kept by default. |
 | `help` | Print usage. Use `agent-memory help`, `bash scripts/install.sh help`, or `.\scripts\install.ps1 -Command help`. |
 
 | Node, Python, and Bash | PowerShell | Applies to | Effect |
 | --- | --- | --- | --- |
-| `--path <config-file>` | `-ExtraPaths <path[]>` | `sync`, `status`, `uninstall` | Add to the default config targets. Repeat `--path` per file or pass an array to `-ExtraPaths`. |
+| `--path <file>` | `-ExtraPaths <path[]>` | `sync`, `status`, `uninstall`, and `doctor` (Node and Python) | Add to the default config targets. Repeat `--path` per file or pass an array to `-ExtraPaths`. |
+| `--scope <scope>` (Node and Python) | — | `list`, `search` | Limit the command to `_global` or one project scope. |
 | `--create-dirs` | `-CreateDirs` | `sync` | Create missing target parent directories. By default, `sync` skips targets whose parent directories are missing. |
 | `--purge` | `-Purge` | `uninstall` | Recursively delete `~/.agent-memory/`, including all saved global and project cases. |
 | `--help`, `-h` (Node and Python) | `-Command help` | Help | Print usage and exit successfully. |
