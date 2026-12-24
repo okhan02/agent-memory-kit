@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
 import shutil
 import stat
+import subprocess
 import sys
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -159,10 +163,34 @@ def init_memory(memory_root: Path) -> None:
     for target, content in store_files.items():
         write_if_missing(memory_root, target, content)
 
-def config_targets(memory_root: Path, targets: list[Path]) -> list[Path]:
-    return list(resolved_hook_targets(memory_root, targets))
+def reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
 
-def resolved_hook_targets(memory_root: Path, targets: list[Path], report=None) -> dict[Path, Path]:
+
+def registry_paths(memory_root: Path) -> list[Path]:
+    try:
+        content = read_store_file(memory_root, memory_root / "config.json")
+    except OSError as error:
+        raise OSError(f"Cannot safely read config.json: {error}") from error
+    if content is None:
+        return []
+    try:
+        config = json.loads(content, parse_constant=reject_json_constant)
+    except (ValueError, RecursionError) as error:
+        raise OSError("Invalid JSON in config.json.") from error
+    if (
+        not isinstance(config, dict) or config.keys() != {"extraPaths"}
+        or not isinstance(config["extraPaths"], list)
+        or any(not isinstance(value, str) or not value.strip() or re.search(r"[\x00\ud800-\udfff]", value)
+               for value in config["extraPaths"])
+    ):
+        raise OSError("Invalid config.json schema: expected an object with an extraPaths array of non-empty path strings.")
+    return [expand_user_path(value, memory_root.parent) for value in config["extraPaths"]]
+
+
+def resolved_hook_targets(
+    memory_root: Path, targets: list[Path], report=None, *, for_mutation: bool = False,
+) -> dict[Path, Path]:
     resolved_store = memory_root.resolve()
     try:
         store_info = resolved_store.stat()
@@ -182,8 +210,16 @@ def resolved_hook_targets(memory_root: Path, targets: list[Path], report=None) -
                     continue
         return False
 
+    try:
+        registered = dict.fromkeys(registry_paths(memory_root))
+    except OSError as error:
+        if report is None:
+            raise
+        report(str(error), "config_error")
+        registered = {}
+
     resolved_targets = {}
-    for file_path in targets:
+    for file_path in dict.fromkeys([*targets, *registered]):
         try:
             absolute = Path(os.path.abspath(file_path))
             resolved = file_path.resolve()
@@ -192,13 +228,16 @@ def resolved_hook_targets(memory_root: Path, targets: list[Path], report=None) -
                 or points_inside_store(resolved)
                 or points_inside_store(file_path.parent.resolve())
             ):
-                raise OSError(f"Refusing hook target inside the memory store: {file_path}")
+                origin = " from config.json" if file_path in registered else ""
+                raise OSError(f"Refusing hook target inside the memory store{origin}: {file_path}")
         except (OSError, RuntimeError) as error:
             if report is None:
                 raise
-            report(str(error))
+            report(str(error), "config_error" if file_path in registered else "hook_error")
             continue
-        resolved_targets.setdefault(resolved, file_path)
+        # Preserve the legacy mutation messages when only built-in and CLI paths are used.
+        display_path = resolved if for_mutation and not registered else file_path
+        resolved_targets.setdefault(resolved, display_path)
     return resolved_targets
 
 def read_config(file_path: Path) -> str:
@@ -320,12 +359,12 @@ def strip_hook(content: str) -> str:
     return "".join(kept)
 
 def sync_hooks(memory_root: Path, targets: list[Path], create_dirs: bool) -> None:
-    targets = config_targets(memory_root, targets)
+    resolved_targets = resolved_hook_targets(memory_root, targets, for_mutation=True)
     init_memory(memory_root)
     for name in ("README.md", "MEMORY_PROTOCOL.md"):
         atomic_write(memory_root / name, read_template(name) + "\n", memory_root=memory_root)
     hook_block = read_template("hook-block.md")
-    for file_path in targets:
+    for file_path, original in resolved_targets.items():
         if not file_path.parent.exists():
             if create_dirs:
                 file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -338,35 +377,48 @@ def sync_hooks(memory_root: Path, targets: list[Path], create_dirs: bool) -> Non
         updated = f"{bom}{hook_block}\n" + (f"\n{user_text}" if user_text else "")
         if updated != existing:
             atomic_write(file_path, updated)
-        print(f"Synced hook: {file_path}")
+        print(f"Synced hook: {original}")
 
 def uninstall_hooks(memory_root: Path, targets: list[Path], purge: bool) -> None:
     if purge:
         validate_store_path(memory_root, memory_root, directory=True)
-    targets = config_targets(memory_root, targets)
-    for file_path in targets:
+    resolved_targets = resolved_hook_targets(memory_root, targets, for_mutation=True)
+    for file_path, original in resolved_targets.items():
         if not file_path.exists():
             continue
         existing = read_config(file_path)
         cleaned = strip_hook(existing)
         if cleaned != existing:
             atomic_write(file_path, cleaned)
-            print(f"Removed hook from: {file_path}")
+            print(f"Removed hook from: {original}")
     if purge and memory_root.exists():
         shutil.rmtree(memory_root)
         print(f"Deleted memory store: {memory_root}")
 
-def show_status(memory_root: Path, targets: list[Path]) -> None:
-    exists = validate_store_path(memory_root, memory_root, directory=True) is not None
-    print(f"Memory store exists: {str(exists).lower()} ({memory_root})")
+def gather_status(memory_root: Path, targets: list[Path]) -> dict:
+    store_exists = validate_store_path(memory_root, memory_root, directory=True) is not None
+    scopes = [
+        {"scope": name, "caseCount": len(list_case_files(memory_root, memory_root / name / "cases"))}
+        for name in scope_names(memory_root)
+    ]
+    hooks = [
+        {"path": str(path), "status": "hooked" if strip_hook(content) != content else "plain"}
+        for path, content in read_hooks(memory_root, targets)
+    ]
+    return {"storeExists": store_exists, "storePath": str(memory_root), "scopes": scopes, "targets": hooks}
+
+
+def print_status(result: dict) -> None:
+    exists = result["storeExists"]
+    print(f"Memory store exists: {str(exists).lower()} ({result['storePath']})")
     if exists:
         print("Scopes:")
-        for name in scope_names(memory_root):
-            count = len(list_case_files(memory_root, memory_root / name / "cases"))
-            print(f"  {name}: {count} case(s)")
-    for file_path, content in read_hooks(memory_root, targets):
-        has_hook = strip_hook(content) != content
-        print(f"[{'HOOKED' if has_hook else 'PLAIN '}] {file_path}")
+        for scope in result["scopes"]:
+            print(f"  {scope['scope']}: {scope['caseCount']} case(s)")
+    for target in result["targets"]:
+        tag = "HOOKED" if target["status"] == "hooked" else "PLAIN "
+        print(f"[{tag}] {target['path']}")
+
 
 def read_hooks(memory_root: Path, targets: list[Path], report=None):
     for resolved, original in resolved_hook_targets(memory_root, targets, report).items():
@@ -388,24 +440,42 @@ def read_hooks(memory_root: Path, targets: list[Path], report=None):
             continue
         yield original, content
 
-def list_cases(memory_root: Path, selected_scope: str | None) -> None:
-    names = scope_names(memory_root, selected_scope)
-    if not names:
-        print("No scopes found.")
-    for name in names:
-        scope = read_scope(memory_root, name)
-        print(f"{name}:")
-        if not scope.rows:
-            print("  No indexed cases.")
-        for row in scope.rows:
-            print("  " + " | ".join(row.fields))
-
-def search_cases(memory_root: Path, selected_scope: str | None, query: str) -> None:
-    needle = query.lower()
-    found = False
+def gather_list(memory_root: Path, selected_scope: str | None) -> dict:
+    exists = validate_store_path(memory_root, memory_root, directory=True) is not None
+    scopes = []
     for name in scope_names(memory_root, selected_scope):
         scope = read_scope(memory_root, name)
-        index_lines = scope.index.removeprefix(UTF8_BOM).split("\n") if scope.index is not None else []
+        lines = split_lines((scope.index or "").removeprefix(UTF8_BOM))
+        entries = []
+        for row in scope.rows:
+            case_id, *rest = row.fields
+            tool, keywords, symptom = rest if len(rest) == 3 else [None, *rest]
+            entries.append({
+                "id": case_id, "tool": tool, "keywords": keywords, "symptom": symptom,
+                "raw": strip_ending(lines[row.line]),
+            })
+        scopes.append({"scope": name, "entries": entries})
+    return {"storeExists": exists, "scopeFilter": selected_scope, "scopes": scopes}
+
+
+def print_list(result: dict) -> None:
+    if not result["scopes"]:
+        print("No scopes found.")
+    for scope in result["scopes"]:
+        print(f"{scope['scope']}:")
+        if not scope["entries"]:
+            print("  No indexed cases.")
+        for entry in scope["entries"]:
+            fields = [entry[key] for key in ("id", "tool", "keywords", "symptom") if entry[key] is not None]
+            print("  " + " | ".join(fields))
+
+
+def gather_search(memory_root: Path, selected_scope: str | None, query: str) -> dict:
+    needle = query.lower()
+    matches = []
+    for name in scope_names(memory_root, selected_scope):
+        scope = read_scope(memory_root, name)
+        index_lines = (scope.index or "").removeprefix(UTF8_BOM).split("\n")
         matching_cases = []
         for case in scope.cases:
             body = read_store_file(memory_root, case.path)
@@ -415,16 +485,29 @@ def search_cases(memory_root: Path, selected_scope: str | None, query: str) -> N
         returned_ids = set()
         for row in scope.rows:
             if row.case_id in matched_ids or needle in index_lines[row.line].lower():
-                print(f"{name} | " + " | ".join(row.fields))
+                matches.append({
+                    "scope": name, "id": row.fields[0], "source": "index", "file": None,
+                    "summary": " | ".join(row.fields),
+                })
                 returned_ids.add(row.case_id)
-                found = True
         for case in matching_cases:
             if case.case_id not in returned_ids:
-                identity = case.display_id or case.path.name
-                print(f"{name} | {identity} | Case file: {case.path.name}")
-                found = True
-    if not found:
+                matches.append({
+                    "scope": name, "id": case.display_id, "source": "case", "file": case.path.name,
+                    "summary": f"Case file: {case.path.name}",
+                })
+    return {"query": query, "scopeFilter": selected_scope, "matches": matches}
+
+
+def print_search(result: dict) -> None:
+    for match in result["matches"]:
+        fields = [match["scope"]]
+        if match["source"] == "case":
+            fields.append(match["id"] or match["file"])
+        print(" | ".join([*fields, match["summary"]]))
+    if not result["matches"]:
         print("No matches found")
+
 
 SECRET_PATTERNS = (
     ("credential", re.compile(r"[a-z][a-z0-9+.-]*://[^\s:/@<>]+:[^\s/@<>]+@[^\s/@<>]+", re.IGNORECASE | re.ASCII)),
@@ -438,7 +521,7 @@ def suspicious_lines(content: str, relative_path: str, report) -> None:
     for number, line in enumerate(content.split("\n"), start=1):
         for kind, pattern in SECRET_PATTERNS:
             if pattern.search(line):
-                report(f"Potential unredacted {kind} in {relative_path}:{number}")
+                report(f"Potential unredacted {kind} in {relative_path}:{number}", "redaction")
 
 def malformed_hooks(content: str) -> bool:
     inside = False
@@ -473,10 +556,10 @@ def doctor_scope(memory_root: Path, name: str, report) -> None:
     duplicate_rows = set()
     for row in parse_index(index):
         if row.case_id in indexed and row.case_id not in duplicate_rows:
-            report(f"Duplicate index ID {row.case_id} in {name}")
+            report(f"Duplicate index ID {row.case_id} in {name}", "duplicate_index_id")
             duplicate_rows.add(row.case_id)
         if row.case_id not in indexed and row.case_id not in case_ids:
-            report(f"Missing case file for {row.case_id} in {name}")
+            report(f"Missing case file for {row.case_id} in {name}", "missing_case")
         indexed.add(row.case_id)
     if index is not None:
         suspicious_lines(index.removeprefix(UTF8_BOM), f"{name}/index.md", report)
@@ -487,11 +570,11 @@ def doctor_scope(memory_root: Path, name: str, report) -> None:
         relative = f"{name}/cases/{case.path.name}"
         if case.case_id is not None:
             if case.case_id in seen_cases and case.case_id not in duplicate_cases:
-                report(f"Duplicate case ID {case.case_id} in {name}")
+                report(f"Duplicate case ID {case.case_id} in {name}", "duplicate_case_id")
                 duplicate_cases.add(case.case_id)
             seen_cases.add(case.case_id)
         if case.case_id not in indexed:
-            report(f"Orphan case file {relative}")
+            report(f"Orphan case file {relative}", "orphan_case")
         try:
             content = read_store_file(memory_root, case.path)
         except OSError as error:
@@ -500,12 +583,15 @@ def doctor_scope(memory_root: Path, name: str, report) -> None:
         if content is not None:
             lines = len(split_lines(content))
             if lines > 20:
-                report(f"{relative} exceeds 20 lines ({lines})")
+                report(f"{relative} exceeds 20 lines ({lines})", "case_too_long")
             suspicious_lines(content, relative, report)
 
-def doctor(memory_root: Path, targets: list[Path]) -> int:
-    issues = []
-    report = issues.append
+def gather_doctor(memory_root: Path, targets: list[Path]) -> dict:
+    distinct = {}
+
+    def report(message: str, issue_type: str = "store_error") -> None:
+        distinct.setdefault(message, {"type": issue_type, "message": message})
+
     try:
         validate_store_path(memory_root, memory_root, directory=True)
     except OSError as error:
@@ -515,13 +601,13 @@ def doctor(memory_root: Path, targets: list[Path]) -> int:
                                     ("_global/index.md", False), ("_global/cases", True)):
             try:
                 if validate_store_path(memory_root, memory_root / relative, directory=directory) is None:
-                    report(f"Missing {relative}")
+                    report(f"Missing {relative}", "missing_store_entry")
             except OSError as error:
                 report(str(error))
         try:
             global_path = memory_root / "_global"
             if validate_store_path(memory_root, global_path, directory=True) and os.path.lexists(global_path / ".promote.lock"):
-                report("Promotion lock exists in _global")
+                report("Promotion lock exists in _global", "promotion_lock")
         except OSError as error:
             report(str(error))
         try:
@@ -532,14 +618,18 @@ def doctor(memory_root: Path, targets: list[Path]) -> int:
         try:
             for target, content in read_hooks(memory_root, targets, report):
                 if malformed_hooks(content):
-                    report(f"Malformed hook markers in {target}")
+                    report(f"Malformed hook markers in {target}", "malformed_hook")
         except (OSError, RuntimeError) as error:
             report(str(error))
-    for issue in dict.fromkeys(issues):
-        print(f"Issue: {issue}")
-    count = len(set(issues))
-    print(f"Doctor found {count} issue(s)." if count else "No issues found.")
-    return int(bool(count))
+    issues = list(distinct.values())
+    return {"storePath": str(memory_root), "ok": not issues, "issueCount": len(issues), "issues": issues}
+
+
+def print_doctor(result: dict) -> None:
+    for issue in result["issues"]:
+        print(f"Issue: {issue['message']}")
+    print("No issues found." if result["ok"] else f"Doctor found {result['issueCount']} issue(s).")
+
 
 def line_ending(content: str) -> str:
     match = re.search(r"\r?\n", content)
@@ -609,20 +699,21 @@ def prepare_promotion(memory_root: Path, project: str, case_id: str) -> tuple[Sc
         raise OSError("Global index and cases directory are required. Run agent-memory doctor.")
     return source, rows[0], case, content, global_scope
 
+def free_case_id(occupied: set, start: int, scope: str) -> str:
+    for offset in range(0x10000):
+        candidate = f"E-{(start + offset) % 0x10000:04x}"
+        if candidate not in occupied:
+            return candidate
+    raise OSError(f"No free case ID in {scope}.")
+
+
 def plan_promotion(project: str, case_id: str, source: Scope, row: IndexRow, case: CaseFile,
                    content: str, global_scope: Scope) -> Promotion:
     assert source.index is not None and global_scope.index is not None
     occupied = {row.case_id for row in global_scope.rows} | {item.case_id for item in global_scope.cases}
     destination_id = case_id
     if case_id in occupied:
-        start = secrets.randbelow(0x10000)
-        for offset in range(0x10000):
-            candidate = f"E-{(start + offset) % 0x10000:04x}"
-            if candidate not in occupied:
-                destination_id = candidate
-                break
-        else:
-            raise OSError("No free case ID in _global.")
+        destination_id = free_case_id(occupied, secrets.randbelow(0x10000), "_global")
 
     source_bom = UTF8_BOM if source.index.startswith(UTF8_BOM) else ""
     source_lines = split_lines(source.index[len(source_bom):])
@@ -681,9 +772,8 @@ def apply_promotion(memory_root: Path, plan: Promotion) -> None:
             recovery = " Recovery incomplete. Run agent-memory doctor."
         raise OSError(f"Promotion failed while {step}: {error}{recovery}") from error
 
-def promote(memory_root: Path, project: str, case_id: str) -> None:
-    case_id = normalize_id(case_id)
-    prepare_promotion(memory_root, project, case_id)
+@contextmanager
+def store_lock(memory_root: Path):
     lock = memory_root / "_global" / ".promote.lock"
     validate_store_path(memory_root, lock.parent, directory=True)
     try:
@@ -692,60 +782,393 @@ def promote(memory_root: Path, project: str, case_id: str) -> None:
         raise OSError("Promotion lock exists. Run agent-memory doctor before retrying.") from error
     owner = lock.lstat()
     try:
-        plan = plan_promotion(project, case_id, *prepare_promotion(memory_root, project, case_id))
-        apply_promotion(memory_root, plan)
+        yield
     finally:
         current = validate_store_path(memory_root, lock, directory=True)
         if current is not None and os.path.samestat(owner, current):
             lock.rmdir()
+
+
+def promote(memory_root: Path, project: str, case_id: str) -> None:
+    case_id = normalize_id(case_id)
+    prepare_promotion(memory_root, project, case_id)
+    with store_lock(memory_root):
+        plan = plan_promotion(project, case_id, *prepare_promotion(memory_root, project, case_id))
+        apply_promotion(memory_root, plan)
     if plan.destination_id != case_id:
         print(f"Remapped ID {case_id} to {plan.destination_id}.")
     print(f"Promoted {project}/{case_id} to _global/{plan.destination_id}.")
 
+def require_store(root: Path) -> None:
+    if validate_store_path(root, root, directory=True) is None:
+        raise OSError("Memory store missing. Run agent-memory init.")
+
+
+def check_backup_tree(root: Path) -> None:
+    require_store(root)
+    pending = [root]
+    while pending:
+        for target in pending.pop().iterdir():
+            info = target.lstat()
+            if is_link(info):
+                raise OSError(f"Refusing symlink or junction in memory store: {target}")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(target)
+            elif not stat.S_ISREG(info.st_mode):
+                raise OSError("Unsafe entry in memory store.")
+
+
+def backup(root: Path, init: bool, message: str | None, no_commit: bool) -> None:
+    check_backup_tree(root)
+    # Pin Git to this store even inside another repository or a Git hook.
+    env = os.environ.copy()
+    for key in ("GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_PREFIX", "GIT_QUARANTINE_PATH"):
+        env.pop(key, None)
+    env.update(GIT_DIR=str(root / ".git"), GIT_WORK_TREE=str(root))
+
+    def git(*args: str) -> int:
+        try:
+            result = subprocess.run(["git", *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            raise OSError("Git unavailable. Install git and check PATH.") from error
+        if result.returncode == 0 or (args[0] == "diff" and result.returncode == 1):
+            return result.returncode
+        hint = " Check Git author identity and commit settings." if args[0] == "commit" else ""
+        raise OSError(f"Git {args[0]} failed.{hint}")
+
+    git("--version")
+    if validate_store_path(root, root / ".git", directory=True) is None:
+        if not init:
+            raise OSError("No backup repository. Pass --init to initialize Git in the memory store.")
+        git("init")
+    if init:
+        atomic_write(root / ".gitignore", "*.lock\n.promote.lock/\n*.tmp\n*.tmp.*\n", memory_root=root, create_only=True)
+    git("add", "-A")
+    if not git("diff", "--cached", "--quiet"):
+        print("Nothing to back up.")
+    elif no_commit:
+        print("Backup staged.")
+    else:
+        git("commit", "-m", message or "backup: agent-memory snapshot")
+        print("Backup committed.")
+
+
+PLAYBOOK_FORMAT = "agent-memory-playbook"
+INVALID_BUNDLE = "Invalid or unsafe playbook. Check format, scopes, case IDs, filenames and content (1 MiB maximum per case)."
+
+
+def playbook_path(root: Path, raw: str, *, output: bool = False) -> Path:
+    path = expand_user_path(raw, root.parent)
+    unsafe = OSError("Unsafe or inaccessible playbook path.")
+    if output and path.is_relative_to(root):
+        raise unsafe
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            if output and part == path:
+                continue
+            raise unsafe from None
+        expected = stat.S_ISREG if part == path else stat.S_ISDIR
+        if is_link(info) or not expected(info.st_mode):
+            raise unsafe
+    return path
+
+
+def validate_playbook(bundle: dict, remap_scope: str | None = None) -> None:
+    invalid = OSError(INVALID_BUNDLE)
+    if (not isinstance(bundle, dict) or bundle.keys() != {"format", "version", "exportedAt", "scopes"}
+            or bundle["format"] != PLAYBOOK_FORMAT or isinstance(bundle["version"], bool) or bundle["version"] != 1
+            or not isinstance(bundle["scopes"], list) or not isinstance(bundle["exportedAt"], str)
+            or not re.fullmatch(r"[0-9]{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)", bundle["exportedAt"])):
+        raise invalid
+    try:
+        datetime.fromisoformat(bundle["exportedAt"].replace("Z", "+00:00"))
+    except ValueError:
+        raise invalid from None
+    scopes = set()
+    for group in bundle["scopes"]:
+        if (not isinstance(group, dict) or group.keys() != {"scope", "cases"}
+                or not isinstance(group["scope"], str) or not valid_scope(group["scope"])
+                or group["scope"] in scopes or not isinstance(group["cases"], list)):
+            raise invalid
+        scopes.add(group["scope"])
+        ids = set()
+        for item in group["cases"]:
+            if (not isinstance(item, dict) or item.keys() != {"id", "filename", "indexRow", "content"}
+                    or any(not isinstance(value, str) or re.search(r"[\0\ud800-\udfff]", value) for value in item.values())):
+                raise invalid
+            case_id, filename = item["id"], item["filename"]
+            row, content = item["indexRow"], item["content"]
+            key = normalize_id(case_id)
+            match = CASE_FILE_PATTERN.fullmatch(filename)
+            rows = parse_index(row)
+            if (not ID_PATTERN.fullmatch(case_id) or key in ids or not filename.endswith(".md") or ".." in filename or ".tmp." in filename
+                    or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename) or len(filename.encode()) > 255
+                    or not match or normalize_id(match[1]) != key or re.search(r"[\r\n\ufeff]", row)
+                    or not rows or rows[0].case_id != key or not content.strip() or len(content.encode()) > 1024 * 1024):
+                raise invalid
+            ids.add(key)
+            heading = re.search(rf"^#[ \t]+({CASE_ID})[ \t]*:", content.removeprefix(UTF8_BOM), re.I | re.M | re.ASCII)
+            if heading and normalize_id(heading[1]) != key:
+                raise invalid
+            for declared in re.findall(r"^- Scope:[ \t]*([^\r\n]*)", content, re.M):
+                declared = declared.strip()
+                if not valid_scope(declared) or declared not in (group["scope"], remap_scope):
+                    raise invalid
+
+
+def export_playbook(root: Path, out: str, scope: str | None) -> None:
+    require_store(root)
+    names = scope_names(root, scope)
+    if scope and not names:
+        raise OSError("Requested scope does not exist.")
+    scopes = []
+    for name in names:
+        source = read_scope(root, name)
+        cases = [case for case in source.cases if ".tmp." not in case.path.name]
+        files = {case.case_id: case for case in cases}
+        lines = split_lines((source.index or "").removeprefix(UTF8_BOM))
+        records = []
+        for row in source.rows:
+            case = files.pop(row.case_id, None)
+            if case is None:
+                raise OSError("Missing or ambiguous case. Run agent-memory doctor.")
+            records.append({
+                "id": row.fields[0], "filename": case.path.name, "indexRow": strip_ending(lines[row.line]),
+                "content": read_store_file(root, case.path),
+            })
+        if files or len(records) != len(cases):
+            raise OSError("Unindexed or ambiguous case. Run agent-memory doctor.")
+        scopes.append({"scope": name, "cases": records})
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    bundle = {"format": PLAYBOOK_FORMAT, "version": 1, "exportedAt": timestamp, "scopes": scopes}
+    validate_playbook(bundle)
+    atomic_write(playbook_path(root, out, output=True), json.dumps(bundle, indent=2, ensure_ascii=False) + "\n")
+    print(f"Exported {sum(len(group['cases']) for group in scopes)} case(s).")
+
+
+def normalized_case(content: str) -> str:
+    return content.removeprefix(UTF8_BOM).replace("\r\n", "\n")
+
+
+def rewrite_case(item: dict, case_id: str, scope: str) -> tuple[str, str]:
+    suffix = item["filename"][len(item["id"]):]
+    content = re.sub(r"^(- Scope:[ \t]*)[^\r\n]*?([ \t]*)(?=\r?$)", lambda match: match[1] + scope + match[2],
+                     item["content"], flags=re.M)
+    if case_id == item["id"]:
+        return item["filename"], content
+    body = content.removeprefix(UTF8_BOM)
+    bom = UTF8_BOM if content.startswith(UTF8_BOM) else ""
+    heading = re.compile(rf"^(#[ \t]+){item['id']}(?=[ \t]*:)", re.I | re.M | re.ASCII)
+    if heading.search(body):
+        body = heading.sub(lambda match: match[1] + case_id, body, count=1)
+    else:
+        body = f"# {case_id}: {suffix[1:-3]}{line_ending(body)}{body}"
+    return case_id + suffix, bom + body
+
+
+@dataclass(frozen=True)
+class ImportWrite:
+    path: Path
+    before: str | None
+    after: str
+
+
+def plan_import(root: Path, bundle: dict, scope: str | None) -> tuple[list[str], list[Path], list[ImportWrite]]:
+    groups = {"_global": []}
+    for group in bundle["scopes"]:
+        groups.setdefault(scope or group["scope"], []).extend(group["cases"])
+    actions = []
+    directories = []
+    writes = []
+    for name in ("README.md", "MEMORY_PROTOCOL.md"):
+        path = root / name
+        if validate_store_path(root, path) is None:
+            writes.append(ImportWrite(path, None, read_template(name) + "\n"))
+    for name, items in groups.items():
+        destination = read_scope(root, name)
+        cases = root / name / "cases"
+        directories.extend([cases.parent, cases])
+        existing = {}
+        occupied = {row.case_id for row in destination.rows}
+        for case in destination.cases:
+            if case.case_id is None:
+                continue
+            if case.case_id in existing:
+                raise OSError("Ambiguous destination. Run agent-memory doctor.")
+            existing[case.case_id] = (case.path.name, read_store_file(root, case.path))
+            occupied.add(case.case_id)
+        reserved = occupied | {normalize_id(item["id"]) for item in items}
+        candidate = 0
+        rows = []
+        for item in items:
+            case_id = item["id"]
+            key = normalize_id(case_id)
+            filename, content = rewrite_case(item, case_id, name)
+            if key in existing and normalized_case(existing[key][1]) == normalized_case(content):
+                actions.append(f"skip {name}/{case_id}")
+                continue
+            if key in occupied:
+                # Probe in the same order in both runtimes, recognizing an earlier remap on retry.
+                suffix = item["filename"][len(item["id"]):]
+                if any(
+                    previous != key and previous.startswith("E-") and old_name[6:] == suffix
+                    and normalized_case(old_body) == normalized_case(rewrite_case(item, previous, name)[1])
+                    for previous, (old_name, old_body) in existing.items()
+                ):
+                    actions.append(f"skip {name}/{item['id']}")
+                    continue
+                case_id = free_case_id(reserved, candidate, name)
+                reserved.add(case_id)
+                candidate = int(case_id[2:], 16) + 1
+                filename, content = rewrite_case(item, case_id, name)
+                actions.append(f"remap {name}/{item['id']} -> {case_id}")
+            else:
+                actions.append(f"add {name}/{case_id}")
+            occupied.add(normalize_id(case_id))
+            existing[normalize_id(case_id)] = (filename, content)
+            writes.append(ImportWrite(cases / filename, None, content))
+            row = item["indexRow"]
+            if case_id != item["id"]:
+                row = re.sub(item["id"], case_id, row, count=1, flags=re.I | re.ASCII)
+            rows.append(row)
+        if rows or destination.index is None:
+            base = destination.index
+            if base is None:
+                base = GLOBAL_INDEX if name == "_global" else "# Error Index\n"
+            ending = line_ending(base)
+            separator = ending if rows and base.removeprefix(UTF8_BOM) and not base.endswith("\n") else ""
+            after = base + separator + "".join(row + ending for row in rows)
+            writes.append(ImportWrite(destination.index_path, destination.index, after))
+    return actions, directories, writes
+
+
+def apply_import(root: Path, bundle: dict, scope: str | None) -> list[str]:
+    created = []
+
+    def ensure_directory(directory: Path) -> None:
+        if validate_store_path(root, directory, directory=True) is not None:
+            return
+        try:
+            directory.mkdir()
+            created.append(directory)
+        except FileExistsError:
+            if validate_store_path(root, directory, directory=True) is None:
+                raise
+
+    try:
+        ensure_directory(root)
+        ensure_directory(root / "_global")
+        with store_lock(root):
+            actions, directories, writes = plan_import(root, bundle, scope)
+            applied = []
+            try:
+                for directory in directories:
+                    ensure_directory(directory)
+                for change in writes:
+                    check_store_snapshot(root, change.path, change.before)
+                    if not atomic_write(change.path, change.after, memory_root=root, create_only=change.before is None):
+                        raise OSError("Store changed during import.")
+                    applied.append(change)
+            except OSError as error:
+                incomplete = False
+                for change in reversed(applied):
+                    try:
+                        check_store_snapshot(root, change.path, change.after)
+                        if change.before is None:
+                            change.path.unlink()
+                        else:
+                            atomic_write(change.path, change.before, memory_root=root)
+                    except OSError:
+                        incomplete = True
+                recovery = " Recovery incomplete. Run agent-memory doctor." if incomplete else " Changes rolled back."
+                raise OSError("Import failed." + recovery) from error
+            return actions
+    except OSError:
+        for directory in reversed(created):
+            try:
+                if validate_store_path(root, directory, directory=True):
+                    directory.rmdir()
+            except OSError:
+                # A concurrent writer may now own files here. Never remove a non-empty directory.
+                pass
+        raise
+
+
+def import_playbook(root: Path, raw: str, scope: str | None, dry_run: bool) -> None:
+    path = playbook_path(root, raw)
+    try:
+        bundle = json.loads(read_config(path), parse_constant=reject_json_constant)
+    except (OSError, ValueError, RecursionError):
+        raise OSError(INVALID_BUNDLE) from None
+    validate_playbook(bundle, scope)
+    if dry_run:
+        actions, _, _ = plan_import(root, bundle, scope)
+        for action in actions:
+            print(action)
+    else:
+        actions = apply_import(root, bundle, scope)
+    added, remapped, skipped = (sum(action.startswith(verb) for action in actions) for verb in ("add", "remap", "skip"))
+    label = "Dry run" if dry_run else "Imported"
+    print(f"{label}: added={added} remapped={remapped} skipped={skipped}")
+
+
 USAGE = """Usage:
   agent-memory init
   agent-memory sync [--path <config-file>] [--create-dirs]
-  agent-memory status [--path <config-file>]
-  agent-memory list [--scope <scope>]
-  agent-memory search <query> [--scope <scope>]
-  agent-memory doctor [--path <config-file>]
+  agent-memory status [--path <config-file>] [--json]
+  agent-memory list [--scope <scope>] [--json]
+  agent-memory search <query> [--scope <scope>] [--json]
+  agent-memory doctor [--path <config-file>] [--json]
+  agent-memory backup [--init] [--message <msg>] [--no-commit]
+  agent-memory export --out <file> [--scope <scope>]
+  agent-memory import <file> [--scope <scope>] [--dry-run]
   agent-memory promote <project-slug> <ID>
   agent-memory uninstall [--path <config-file>] [--purge]
-  agent-memory help | --help | -h"""
+  agent-memory help | --help | -h
+
+Optional hook targets: ~/.agent-memory/config.json (extraPaths array)."""
 
 COMMANDS = {
     "init": (0, ()),
     "sync": (0, ("--path", "--create-dirs")),
-    "status": (0, ("--path",)),
-    "list": (0, ("--scope",)),
-    "search": (1, ("--scope",)),
-    "doctor": (0, ("--path",)),
+    "status": (0, ("--path", "--json")),
+    "list": (0, ("--scope", "--json")),
+    "search": (1, ("--scope", "--json")),
+    "doctor": (0, ("--path", "--json")),
+    "backup": (0, ("--init", "--message", "--no-commit")),
+    "export": (0, ("--out", "--scope")),
+    "import": (1, ("--scope", "--dry-run")),
     "promote": (2, ()),
     "uninstall": (0, ("--path", "--purge")),
 }
 
-def parse_args(argv: list[str]) -> tuple[str, list[str], list[str], str | None, set[str]]:
+def parse_args(argv: list[str]) -> tuple[str, list[str], list[str], str | None, set[str], dict[str, str]]:
     command, *tokens = argv or ["help"]
     help_flags = ("help", "--help", "-h")
     if command in help_flags and not tokens:
-        return "help", [], [], None, set()
+        return "help", [], [], None, set(), {}
     if command not in COMMANDS:
         raise ValueError
     count, allowed = COMMANDS[command]
     positionals, paths, flags = [], [], set()
     scope = None
+    values = {}
     options = True
     args = iter(tokens)
     for token in args:
         if options and token == "--":
             options = False
         elif options and token in ("--help", "-h"):
-            return "help", [], [], None, set()
+            return "help", [], [], None, set(), {}
         elif options and token.startswith("-"):
             flag, equals, value = token.partition("=")
             if flag not in allowed:
                 raise ValueError
-            if flag in ("--path", "--scope"):
+            if flag in ("--path", "--scope", "--out", "--message"):
                 if not equals:
                     value = next(args, "")
                     if value.startswith("-"):
@@ -754,6 +1177,10 @@ def parse_args(argv: list[str]) -> tuple[str, list[str], list[str], str | None, 
                     raise ValueError
                 if flag == "--path":
                     paths.append(value)
+                elif flag in ("--out", "--message"):
+                    if flag in values or not value.strip():
+                        raise ValueError
+                    values[flag] = value
                 else:
                     if scope is not None or not valid_scope(value):
                         raise ValueError
@@ -766,15 +1193,24 @@ def parse_args(argv: list[str]) -> tuple[str, list[str], list[str], str | None, 
             positionals.append(token)
     if len(positionals) != count or any(not value.strip() for value in positionals):
         raise ValueError
+    if command == "export" and "--out" not in values:
+        raise ValueError
     if command == "promote":
         project, case_id = positionals
         if project == "_global" or not valid_scope(project) or not ID_PATTERN.fullmatch(case_id):
             raise ValueError
-    return command, positionals, paths, scope, flags
+    return command, positionals, paths, scope, flags, values
+
+def print_result(flags: set[str], result: dict, render_text) -> None:
+    if "--json" in flags:
+        sys.stdout.buffer.write((json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    else:
+        render_text(result)
+
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        command, positionals, paths, scope, flags = parse_args(sys.argv[1:] if argv is None else argv)
+        command, positionals, paths, scope, flags, values = parse_args(sys.argv[1:] if argv is None else argv)
     except ValueError:
         print("agent-memory: Invalid usage. Run agent-memory --help.", file=sys.stderr)
         return 2
@@ -791,19 +1227,35 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "sync":
             sync_hooks(memory_root, targets, "--create-dirs" in flags)
         elif command == "status":
-            show_status(memory_root, targets)
+            print_result(flags, gather_status(memory_root, targets), print_status)
         elif command == "list":
-            list_cases(memory_root, scope)
+            print_result(flags, gather_list(memory_root, scope), print_list)
         elif command == "search":
-            search_cases(memory_root, scope, positionals[0])
+            print_result(flags, gather_search(memory_root, scope, positionals[0]), print_search)
         elif command == "doctor":
-            return doctor(memory_root, targets)
+            result = gather_doctor(memory_root, targets)
+            print_result(flags, result, print_doctor)
+            return 0 if result["ok"] else 1
+        elif command == "backup":
+            backup(memory_root, "--init" in flags, values.get("--message"), "--no-commit" in flags)
+        elif command == "export":
+            export_playbook(memory_root, values["--out"], scope)
+        elif command == "import":
+            import_playbook(memory_root, positionals[0], scope, "--dry-run" in flags)
         elif command == "promote":
             promote(memory_root, *positionals)
         elif command == "uninstall":
             uninstall_hooks(memory_root, targets, "--purge" in flags)
     except (OSError, RuntimeError, UnicodeDecodeError) as error:
-        print(f"agent-memory: {error}", file=sys.stderr)
+        message = str(error)
+        if command in ("backup", "export", "import"):
+            if message.startswith("Refusing symlink or junction"):
+                message = "Refusing symlink or junction in memory store."
+            elif message.startswith("Expected a "):
+                message = "Unsafe entry in memory store."
+            elif getattr(error, "errno", None):
+                message = "Cannot access memory store or playbook file."
+        print(f"agent-memory: {message}", file=sys.stderr)
         return 1
     return 0
 

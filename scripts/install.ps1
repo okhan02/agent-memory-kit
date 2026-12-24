@@ -28,10 +28,37 @@ $Targets = @(
   (Join-Path $HomeDir ".codeium\windsurf\memories\global_rules.md")
 ) + $ExtraPaths
 
-function Ensure-Template([string]$Name, [string]$Dest) {
-  if (-not (Test-Path -LiteralPath $Dest)) {
+function Write-AtomicText([string]$Dest, [string]$Text, [System.Text.Encoding]$Encoding) {
+  $directory = [System.IO.Path]::GetDirectoryName($Dest)
+  $staged = Join-Path $directory (".agent-memory-" + [guid]::NewGuid().ToString("N") + ".tmp")
+  $stream = [System.IO.File]::Open($staged, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+  try {
+    try {
+      $writer = [System.IO.StreamWriter]::new($stream, $Encoding)
+      try { $writer.Write($Text) }
+      finally { $writer.Dispose() }
+    }
+    finally { $stream.Dispose() }
+    if ([System.IO.File]::Exists($Dest)) {
+      if ([System.IO.File]::GetAttributes($Dest) -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to replace a link: $Dest"
+      }
+      [System.IO.File]::Replace($staged, $Dest, [NullString]::Value)
+    } else {
+      [System.IO.File]::Move($staged, $Dest)
+    }
+  }
+  finally {
+    if ([System.IO.File]::Exists($staged)) { [System.IO.File]::Delete($staged) }
+  }
+}
+
+# Match Set-Content -Encoding UTF8 on Windows PowerShell and PowerShell Core.
+$TemplateEncoding = [System.Text.UTF8Encoding]::new($PSVersionTable.PSVersion.Major -lt 6)
+function Ensure-Template([string]$Name, [string]$Dest, [switch]$Refresh) {
+  if ($Refresh -or -not (Test-Path -LiteralPath $Dest)) {
     $content = (Invoke-RestMethod -Uri "$RawBase/templates/$Name" -UseBasicParsing).Trim()
-    Set-Content -LiteralPath $Dest -Value ($content + "`n") -Encoding UTF8
+    Write-AtomicText $Dest ($content + "`n" + [Environment]::NewLine) $TemplateEncoding
   }
 }
 
@@ -41,7 +68,8 @@ function Invoke-InitStore {
   Ensure-Template "MEMORY_PROTOCOL.md" (Join-Path $MemRoot "MEMORY_PROTOCOL.md")
   $idx = Join-Path $MemRoot "_global\index.md"
   if (-not (Test-Path -LiteralPath $idx)) {
-    Set-Content -LiteralPath $idx -Value "# Global Error Index`n# Format: ID | Tool/Code | Keywords | Short Symptom`n" -Encoding UTF8
+    $header = "# Global Error Index`n# Format: ID | Tool/Code | Keywords | Short Symptom`n"
+    Write-AtomicText $idx ($header + [Environment]::NewLine) $TemplateEncoding
   }
 }
 
@@ -98,8 +126,8 @@ function Remove-HookBlocks([string]$Content) {
 
 function Invoke-SyncHooks {
   Invoke-InitStore
-  Set-Content -LiteralPath (Join-Path $MemRoot "README.md") -Value ((Invoke-RestMethod -Uri "$RawBase/templates/README.md" -UseBasicParsing).Trim() + "`n") -Encoding UTF8
-  Set-Content -LiteralPath (Join-Path $MemRoot "MEMORY_PROTOCOL.md") -Value ((Invoke-RestMethod -Uri "$RawBase/templates/MEMORY_PROTOCOL.md" -UseBasicParsing).Trim() + "`n") -Encoding UTF8
+  Ensure-Template "README.md" (Join-Path $MemRoot "README.md") -Refresh
+  Ensure-Template "MEMORY_PROTOCOL.md" (Join-Path $MemRoot "MEMORY_PROTOCOL.md") -Refresh
   $hookBlock = (Invoke-RestMethod -Uri "$RawBase/templates/hook-block.md" -UseBasicParsing).Trim()
   foreach ($file in ($Targets | Select-Object -Unique)) {
     $parent = Split-Path -Parent $file
@@ -110,7 +138,7 @@ function Invoke-SyncHooks {
     $config = Read-AgentConfig $file
     $cleaned = Remove-HookBlocks $config.Text
     $next = if ($cleaned) { "$hookBlock`n`n$cleaned" } else { "$hookBlock`n" }
-    [System.IO.File]::WriteAllText($config.Path, $next, $config.Encoding)
+    Write-AtomicText $config.Path $next $config.Encoding
     Write-Output "Synced hook: $file"
   }
 }
@@ -121,7 +149,7 @@ function Invoke-UninstallHooks {
     $config = Read-AgentConfig $file
     $cleaned = Remove-HookBlocks $config.Text
     if ($cleaned -cne $config.Text) {
-      [System.IO.File]::WriteAllText($config.Path, $cleaned, $config.Encoding)
+      Write-AtomicText $config.Path $cleaned $config.Encoding
       Write-Output "Removed hook from: $file"
     }
   }

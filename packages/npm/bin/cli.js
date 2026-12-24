@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { randomInt, randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,10 +26,13 @@ const USAGE_ERROR = 'Invalid usage. Run agent-memory --help.';
 const COMMANDS = new Map([
   ['init', [0, []]],
   ['sync', [0, ['--path', '--create-dirs']]],
-  ['status', [0, ['--path']]],
-  ['list', [0, ['--scope']]],
-  ['search', [1, ['--scope']]],
-  ['doctor', [0, ['--path']]],
+  ['status', [0, ['--path', '--json']]],
+  ['list', [0, ['--scope', '--json']]],
+  ['search', [1, ['--scope', '--json']]],
+  ['doctor', [0, ['--path', '--json']]],
+  ['backup', [0, ['--init', '--message', '--no-commit']]],
+  ['export', [0, ['--out', '--scope']]],
+  ['import', [1, ['--scope', '--dry-run']]],
   ['promote', [2, []]],
   ['uninstall', [0, ['--path', '--purge']]],
 ]);
@@ -64,6 +68,8 @@ function parseArgs(argv) {
   const operands = [];
   const extraPaths = [];
   let scope = null;
+  const options = {};
+  let json = false;
   let purgeMemory = false;
   let createMissingParents = false;
   let endOptions = false;
@@ -82,28 +88,37 @@ function parseArgs(argv) {
     const equals = arg.indexOf('=');
     const flag = equals < 0 ? arg : arg.slice(0, equals);
     if (!supportedFlags.includes(flag)) return null;
-    if (flag === '--path' || flag === '--scope') {
+    if (['--path', '--scope', '--out', '--message'].includes(flag)) {
       const value = equals < 0 ? rest[++i] : arg.slice(equals + 1);
       if (!value || (equals < 0 && value.startsWith('-'))) return null;
       if (flag === '--path') {
         extraPaths.push(path.resolve(expandHome(value)));
+      } else if (flag === '--out' || flag === '--message') {
+        const key = flag.slice(2);
+        if (options[key] !== undefined || !trimWhitespace(value)) return null;
+        options[key] = value;
       } else {
         if (scope !== null || !validScope(value)) return null;
         scope = value;
       }
     } else {
       if (equals >= 0) return null;
+      if (flag === '--init') options.init = true;
+      if (flag === '--no-commit') options.noCommit = true;
+      if (flag === '--dry-run') options.dryRun = true;
+      if (flag === '--json') json = true;
       if (flag === '--purge') purgeMemory = true;
       if (flag === '--create-dirs') createMissingParents = true;
     }
   }
 
   if (operands.length !== operandCount) return null;
-  if (command === 'search' && !trimWhitespace(operands[0])) return null;
+  if (command === 'export' && !options.out) return null;
+  if (['search', 'import'].includes(command) && !trimWhitespace(operands[0])) return null;
   if (command === 'promote' && (!validScope(operands[0]) || operands[0] === GLOBAL_SCOPE || !CASE_ID.test(operands[1]))) {
     return null;
   }
-  return { command, operands, extraPaths, scope, purgeMemory, createMissingParents };
+  return { ...options, command, operands, extraPaths, scope, json, purgeMemory, createMissingParents };
 }
 
 function entry(filePath) {
@@ -233,6 +248,30 @@ function isWithin(root, target) {
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
+function registryPaths() {
+  let content;
+  try {
+    content = readStoreFile(path.join(MEMORY_ROOT, 'config.json'));
+  } catch (error) {
+    const message = error.message.replace('Refusing symlink or junction in memory store:',
+      'Refusing symlink or junction in the memory store:');
+    throw new Error(`Cannot safely read config.json: ${message}`, { cause: error });
+  }
+  if (content === null) return [];
+  let config;
+  try {
+    config = JSON.parse(content);
+  } catch {
+    throw new Error('Invalid JSON in config.json.');
+  }
+  if (!config || Object.keys(config).length !== 1 || !Array.isArray(config.extraPaths)
+      || config.extraPaths.some(value => typeof value !== 'string' || !trimWhitespace(value)
+        || /[\u0000\uD800-\uDFFF]/u.test(value))) {
+    throw new Error('Invalid config.json schema: expected an object with an extraPaths array of non-empty path strings.');
+  }
+  return config.extraPaths.map(value => path.resolve(expandHome(value)));
+}
+
 function hookTargets(extraPaths, reportIssue) {
   const targets = new Map();
   const resolvedRoot = resolveTarget(MEMORY_ROOT);
@@ -250,21 +289,23 @@ function hookTargets(extraPaths, reportIssue) {
     }
   }
 
-  for (const filePath of new Set([...DEFAULT_TARGETS, ...extraPaths])) {
+  const registered = new Set(reportOrThrow(registryPaths, reportIssue, 'config_error') ?? []);
+  for (const filePath of new Set([...DEFAULT_TARGETS, ...extraPaths, ...registered])) {
+    const origin = registered.has(filePath) ? ' from config.json' : '';
     reportOrThrow(() => {
       if (isWithin(MEMORY_ROOT, filePath)) {
-        throw new Error(`Refusing hook target inside the memory store: ${filePath}`);
+        throw new Error(`Refusing hook target inside the memory store${origin}: ${filePath}`);
       }
       const destination = path.join(resolveTarget(path.dirname(filePath)), path.basename(filePath));
       if (resolvesInsideStore(destination)) {
-        throw new Error(`Refusing hook target inside the memory store: ${filePath}`);
+        throw new Error(`Refusing hook target inside the memory store${origin}: ${filePath}`);
       }
       const resolved = resolveTarget(destination);
       if (resolved !== destination && resolvesInsideStore(resolved)) {
-        throw new Error(`Refusing hook target inside the memory store: ${filePath}`);
+        throw new Error(`Refusing hook target inside the memory store${origin}: ${filePath}`);
       }
       if (!targets.has(resolved)) targets.set(resolved, filePath);
-    }, reportIssue);
+    }, reportIssue, registered.has(filePath) ? 'config_error' : 'hook_error');
   }
   return targets;
 }
@@ -432,12 +473,12 @@ function parseIndex(text) {
   return { bom, lines, rows };
 }
 
-function reportOrThrow(action, reportIssue) {
+function reportOrThrow(action, reportIssue, type = 'store_error') {
   try {
     return action();
   } catch (error) {
     if (!reportIssue) throw error;
-    reportIssue(error.message);
+    reportIssue(error.message, type);
     return null;
   }
 }
@@ -477,58 +518,84 @@ function readScope(scope, reportIssue) {
   return { indexPath, indexText, index: parseIndex(indexText ?? ''), casesPath, cases: findCases(casesPath, reportIssue) };
 }
 
-function showStatus({ extraPaths }) {
-  const exists = Boolean(checkedStoreEntry(MEMORY_ROOT, true));
-  console.log(`Memory store exists: ${exists} (${MEMORY_ROOT})`);
-  if (exists) {
-    console.log('Scopes:');
-    for (const scope of findScopes(null)) {
-      const cases = findCases(path.join(MEMORY_ROOT, scope, 'cases'));
-      console.log(`  ${scope}: ${cases.length} case(s)`);
-    }
-  }
+function gatherStatus({ extraPaths }) {
+  const storeExists = Boolean(checkedStoreEntry(MEMORY_ROOT, true));
+  const scopes = findScopes(null).map(scope => ({
+    scope, caseCount: findCases(path.join(MEMORY_ROOT, scope, 'cases')).length,
+  }));
+  const targets = [];
   for (const [resolved, original] of hookTargets(extraPaths)) {
     const content = readHookFile(resolved, original);
-    if (content === null) continue;
-    const hasHook = stripHook(content) !== content;
-    console.log(`[${hasHook ? 'HOOKED' : 'PLAIN '}] ${original}`);
+    if (content !== null) {
+      targets.push({ path: original, status: stripHook(content) !== content ? 'hooked' : 'plain' });
+    }
   }
+  return { storeExists, storePath: MEMORY_ROOT, scopes, targets };
 }
 
-function listCases({ scope: filter }) {
-  const scopes = findScopes(filter);
-  if (scopes.length === 0) console.log('No scopes found.');
-  for (const scope of scopes) {
+function printStatus({ storeExists, storePath, scopes, targets }) {
+  console.log(`Memory store exists: ${storeExists} (${storePath})`);
+  if (storeExists) {
+    console.log('Scopes:');
+    for (const { scope, caseCount } of scopes) console.log(`  ${scope}: ${caseCount} case(s)`);
+  }
+  for (const target of targets) console.log((target.status === 'hooked' ? '[HOOKED] ' : '[PLAIN ] ') + target.path);
+}
+
+function gatherList({ scope: scopeFilter }) {
+  const storeExists = Boolean(checkedStoreEntry(MEMORY_ROOT, true));
+  const scopes = findScopes(scopeFilter).map(scope => {
     const { index } = readScope(scope);
+    const entries = index.rows.map(({ fields, position }) => {
+      const [id, ...rest] = fields;
+      const [tool, keywords, symptom] = rest.length === 3 ? rest : [null, ...rest];
+      return { id, tool, keywords, symptom, raw: index.lines[position].replace(/\r?\n$/, '') };
+    });
+    return { scope, entries };
+  });
+  return { storeExists, scopeFilter, scopes };
+}
+
+function printList({ scopes }) {
+  if (scopes.length === 0) console.log('No scopes found.');
+  for (const { scope, entries } of scopes) {
     console.log(`${scope}:`);
-    if (index.rows.length === 0) console.log('  No indexed cases.');
-    for (const { fields } of index.rows) console.log(`  ${fields.join(' | ')}`);
+    if (entries.length === 0) console.log('  No indexed cases.');
+    for (const { id, tool, keywords, symptom } of entries) {
+      const fields = tool === null ? [id, keywords, symptom] : [id, tool, keywords, symptom];
+      console.log('  ' + fields.join(' | '));
+    }
   }
 }
 
-function searchCases({ scope: filter, operands }) {
-  const query = operands[0].toLowerCase();
-  let found = false;
-  for (const scope of findScopes(filter)) {
+function gatherSearch({ scope: scopeFilter, operands: [query] }) {
+  const needle = query.toLowerCase();
+  const matches = [];
+  for (const scope of findScopes(scopeFilter)) {
     const { index, cases } = readScope(scope);
-    const matchingCases = cases.filter(item => readStoreFile(item.filePath)?.toLowerCase().includes(query));
+    const matchingCases = cases.filter(item => readStoreFile(item.filePath)?.toLowerCase().includes(needle));
     const matchingIds = new Set(matchingCases.map(item => item.key));
     const displayedIds = new Set();
     for (const row of index.rows) {
       const raw = index.lines[row.position];
-      if (matchingIds.has(row.id) || raw.toLowerCase().includes(query)) {
-        console.log(`${scope} | ${row.fields.join(' | ')}`);
+      if (matchingIds.has(row.id) || raw.toLowerCase().includes(needle)) {
+        matches.push({ scope, id: row.fields[0], source: 'index', file: null, summary: row.fields.join(' | ') });
         displayedIds.add(row.id);
-        found = true;
       }
     }
     for (const item of matchingCases) {
       if (displayedIds.has(item.key)) continue;
-      console.log(`${scope} | ${item.id ?? item.name} | Case file: ${item.name}`);
-      found = true;
+      matches.push({ scope, id: item.id, source: 'case', file: item.name, summary: `Case file: ${item.name}` });
     }
   }
-  if (!found) console.log('No matches found');
+  return { query, scopeFilter, matches };
+}
+
+function printSearch({ matches }) {
+  for (const { scope, id, source, file, summary } of matches) {
+    console.log([scope, ...(source === 'case' ? [id ?? file] : []), summary].join(' | '));
+  }
+  if (matches.length === 0) console.log('No matches found');
 }
 
 const REDACTION_PATTERNS = [
@@ -541,7 +608,7 @@ const REDACTION_PATTERNS = [
 function checkRedaction(relativePath, lines, reportIssue) {
   for (const [position, line] of lines.entries()) {
     for (const [kind, pattern] of REDACTION_PATTERNS) {
-      if (pattern.test(line)) reportIssue(`Potential unredacted ${kind} in ${relativePath}:${position + 1}`);
+      if (pattern.test(line)) reportIssue(`Potential unredacted ${kind} in ${relativePath}:${position + 1}`, 'redaction');
     }
   }
 }
@@ -563,8 +630,8 @@ function checkScope(scope, reportIssue) {
   const caseIds = new Set(cases.map(item => item.key));
   const indexIds = new Set();
   for (const { id } of index.rows) {
-    if (indexIds.has(id)) reportIssue(`Duplicate index ID ${canonicalId(id)} in ${scope}`);
-    else if (!caseIds.has(id)) reportIssue(`Missing case file for ${canonicalId(id)} in ${scope}`);
+    if (indexIds.has(id)) reportIssue(`Duplicate index ID ${canonicalId(id)} in ${scope}`, 'duplicate_index_id');
+    else if (!caseIds.has(id)) reportIssue(`Missing case file for ${canonicalId(id)} in ${scope}`, 'missing_case');
     indexIds.add(id);
   }
   if (indexText !== null) checkRedaction(`${scope}/index.md`, index.lines, reportIssue);
@@ -572,21 +639,23 @@ function checkScope(scope, reportIssue) {
   const seen = new Set();
   for (const item of cases) {
     const relativePath = `${scope}/cases/${item.name}`;
-    if (item.key !== null && seen.has(item.key)) reportIssue(`Duplicate case ID ${canonicalId(item.key)} in ${scope}`);
-    if (!indexIds.has(item.key)) reportIssue(`Orphan case file ${relativePath}`);
+    if (item.key !== null && seen.has(item.key)) reportIssue(`Duplicate case ID ${canonicalId(item.key)} in ${scope}`, 'duplicate_case_id');
+    if (!indexIds.has(item.key)) reportIssue(`Orphan case file ${relativePath}`, 'orphan_case');
     seen.add(item.key);
 
     const content = reportOrThrow(() => readStoreFile(item.filePath), reportIssue);
     if (content === null) continue;
     const lines = splitLines(content);
-    if (lines.length > 20) reportIssue(`${relativePath} exceeds 20 lines (${lines.length})`);
+    if (lines.length > 20) reportIssue(`${relativePath} exceeds 20 lines (${lines.length})`, 'case_too_long');
     checkRedaction(relativePath, lines, reportIssue);
   }
 }
 
-function doctor({ extraPaths }) {
-  const issues = new Set();
-  const reportIssue = issue => issues.add(issue);
+function gatherDoctor({ extraPaths }) {
+  const distinct = new Map();
+  const reportIssue = (message, type = 'store_error') => {
+    if (!distinct.has(message)) distinct.set(message, { type, message });
+  };
   let safeRoot = true;
   reportOrThrow(() => checkedStoreEntry(MEMORY_ROOT, true), error => {
     safeRoot = false;
@@ -596,25 +665,29 @@ function doctor({ extraPaths }) {
     for (const [relativePath, directory] of [['README.md', false], ['MEMORY_PROTOCOL.md', false],
       ['_global/index.md', false], ['_global/cases', true]]) {
       reportOrThrow(() => {
-        if (!checkedStoreEntry(path.join(MEMORY_ROOT, relativePath), directory)) reportIssue(`Missing ${relativePath}`);
+        if (!checkedStoreEntry(path.join(MEMORY_ROOT, relativePath), directory)) reportIssue(`Missing ${relativePath}`, 'missing_store_entry');
       }, reportIssue);
     }
     reportOrThrow(() => {
       const globalPath = path.dirname(PROMOTION_LOCK);
-      if (checkedStoreEntry(globalPath, true) && entry(PROMOTION_LOCK)) reportIssue('Promotion lock exists in _global');
+      if (checkedStoreEntry(globalPath, true) && entry(PROMOTION_LOCK)) reportIssue('Promotion lock exists in _global', 'promotion_lock');
     }, reportIssue);
     for (const scope of findScopes(null, reportIssue)) checkScope(scope, reportIssue);
     const targets = reportOrThrow(() => hookTargets(extraPaths, reportIssue), reportIssue) ?? [];
     for (const [resolved, original] of targets) {
       reportOrThrow(() => {
         const content = readHookFile(resolved, original);
-        if (content !== null && malformedHooks(content)) reportIssue(`Malformed hook markers in ${original}`);
+        if (content !== null && malformedHooks(content)) reportIssue(`Malformed hook markers in ${original}`, 'malformed_hook');
       }, reportIssue);
     }
   }
-  for (const issue of issues) console.log(`Issue: ${issue}`);
-  console.log(issues.size === 0 ? 'No issues found.' : `Doctor found ${issues.size} issue(s).`);
-  return issues.size === 0 ? 0 : 1;
+  const issues = [...distinct.values()];
+  return { storePath: MEMORY_ROOT, ok: issues.length === 0, issueCount: issues.length, issues };
+}
+
+function printDoctor({ ok, issueCount, issues }) {
+  for (const { message } of issues) console.log(`Issue: ${message}`);
+  console.log(ok ? 'No issues found.' : `Doctor found ${issueCount} issue(s).`);
 }
 
 function preparePromotion(scope, id) {
@@ -640,12 +713,15 @@ function preparePromotion(scope, id) {
 function choosePromotionId(id, global) {
   const occupied = new Set([...global.index.rows.map(row => row.id), ...global.cases.map(item => item.key)]);
   if (!occupied.has(id.toLowerCase())) return id;
-  const start = randomInt(0x10000);
+  return freeCaseId(occupied, randomInt(0x10000), GLOBAL_SCOPE);
+}
+
+function freeCaseId(occupied, start, scope) {
   for (let offset = 0; offset < 0x10000; offset += 1) {
     const candidate = `E-${((start + offset) % 0x10000).toString(16).padStart(4, '0')}`;
     if (!occupied.has(candidate.toLowerCase())) return candidate;
   }
-  throw new Error('No free case ID in _global.');
+  throw new Error(`No free case ID in ${scope}.`);
 }
 
 function preferredEnding(lines) {
@@ -748,9 +824,7 @@ function performPromotion(scope, id, destinationId, plan) {
   }
 }
 
-function promote({ operands: [scope, rawId] }) {
-  const id = canonicalId(rawId);
-  preparePromotion(scope, id);
+function withStoreLock(action) {
   try {
     fs.mkdirSync(PROMOTION_LOCK);
   } catch (error) {
@@ -759,32 +833,355 @@ function promote({ operands: [scope, rawId] }) {
   }
   const lock = checkedStoreEntry(PROMOTION_LOCK, true);
   if (!lock) throw new Error(STORE_CHANGED);
-  let destinationId;
   try {
-    const plan = preparePromotion(scope, id);
-    destinationId = choosePromotionId(id, plan.global);
-    performPromotion(scope, id, destinationId, plan);
+    return action();
   } finally {
     updateFileEntry(() => {
       const current = checkedStoreEntry(PROMOTION_LOCK, true);
       if (current?.dev === lock.dev && current.ino === lock.ino) fs.rmdirSync(PROMOTION_LOCK);
     });
   }
+}
+
+function promote({ operands: [scope, rawId] }) {
+  const id = canonicalId(rawId);
+  preparePromotion(scope, id);
+  const destinationId = withStoreLock(() => {
+    const plan = preparePromotion(scope, id);
+    const chosen = choosePromotionId(id, plan.global);
+    performPromotion(scope, id, chosen, plan);
+    return chosen;
+  });
   if (id !== destinationId) console.log(`Remapped ID ${id} to ${destinationId}.`);
   console.log(`Promoted ${scope}/${id} to ${GLOBAL_SCOPE}/${destinationId}.`);
+}
+
+function requireStore() {
+  if (!checkedStoreEntry(MEMORY_ROOT, true)) throw new Error('Memory store missing. Run agent-memory init.');
+}
+
+function checkBackupTree() {
+  requireStore();
+  const pending = [MEMORY_ROOT];
+  while (pending.length) {
+    const directory = pending.pop();
+    for (const name of fs.readdirSync(directory)) {
+      const target = path.join(directory, name);
+      const info = storeEntry(target);
+      if (info?.isDirectory()) pending.push(target);
+      else if (!info?.isFile()) throw new Error('Unsafe entry in memory store.');
+    }
+  }
+}
+
+function backup({ init, message = 'backup: agent-memory snapshot', noCommit }) {
+  checkBackupTree();
+  // Pin Git to this store even inside another repository or a Git hook.
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|QUARANTINE_PATH)$/i.test(key)) {
+      delete env[key];
+    }
+  }
+  env.GIT_DIR = path.join(MEMORY_ROOT, '.git');
+  env.GIT_WORK_TREE = MEMORY_ROOT;
+  function git(...args) {
+    const result = spawnSync('git', args, { cwd: MEMORY_ROOT, env, windowsHide: true, stdio: 'ignore' });
+    if (result.error) throw new Error('Git unavailable. Install git and check PATH.');
+    if (result.status === 0 || (args[0] === 'diff' && result.status === 1)) return result.status;
+    const hint = args[0] === 'commit' ? ' Check Git author identity and commit settings.' : '';
+    throw new Error(`Git ${args[0]} failed.${hint}`);
+  }
+  git('--version');
+  if (!checkedStoreEntry(env.GIT_DIR, true)) {
+    if (!init) throw new Error('No backup repository. Pass --init to initialize Git in the memory store.');
+    git('init');
+  }
+  if (init) {
+    atomicWrite(path.join(MEMORY_ROOT, '.gitignore'), '*.lock\n.promote.lock/\n*.tmp\n*.tmp.*\n',
+      { store: true, createOnly: true });
+  }
+  git('add', '-A');
+  if (!git('diff', '--cached', '--quiet')) console.log('Nothing to back up.');
+  else if (noCommit) console.log('Backup staged.');
+  else {
+    git('commit', '-m', message);
+    console.log('Backup committed.');
+  }
+}
+
+const PLAYBOOK_FORMAT = 'agent-memory-playbook';
+const INVALID_BUNDLE = 'Invalid or unsafe playbook. Check format, scopes, case IDs, filenames and content (1 MiB maximum per case).';
+
+function playbookPath(raw, output = false) {
+  const file = path.resolve(expandHome(raw));
+  const unsafe = new Error('Unsafe or inaccessible playbook path.');
+  if (output && isWithin(MEMORY_ROOT, file)) throw unsafe;
+  if (path.dirname(file) === file) throw unsafe;
+  const parts = [];
+  for (let current = file; current !== path.dirname(current); current = path.dirname(current)) {
+    parts.unshift(current);
+  }
+  for (const part of parts) {
+    const info = entry(part);
+    if (part === file && output && !info) continue;
+    if (!info || info.isSymbolicLink() || (part === file ? !info.isFile() : !info.isDirectory())) throw unsafe;
+  }
+  return file;
+}
+
+function exactKeys(value, keys) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function validatePlaybook(bundle, remapScope) {
+  const invalid = new Error(INVALID_BUNDLE);
+  if (!exactKeys(bundle, ['format', 'version', 'exportedAt', 'scopes'])
+      || bundle.format !== PLAYBOOK_FORMAT || bundle.version !== 1 || !Array.isArray(bundle.scopes)
+      || typeof bundle.exportedAt !== 'string'
+      || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/.test(bundle.exportedAt)
+      || bundle.exportedAt.startsWith('0000-') || !Number.isFinite(Date.parse(bundle.exportedAt))
+      || new Date(bundle.exportedAt).toISOString().slice(0, 19) !== bundle.exportedAt.slice(0, 19)) throw invalid;
+  const scopes = new Set();
+  for (const group of bundle.scopes) {
+    if (!exactKeys(group, ['scope', 'cases']) || typeof group.scope !== 'string' || !validScope(group.scope)
+        || scopes.has(group.scope) || !Array.isArray(group.cases)) throw invalid;
+    scopes.add(group.scope);
+    const ids = new Set();
+    for (const item of group.cases) {
+      if (!exactKeys(item, ['id', 'filename', 'indexRow', 'content'])
+          || Object.values(item).some(value => typeof value !== 'string' || /[\0\uD800-\uDFFF]/u.test(value))) throw invalid;
+      const { id, filename, indexRow, content } = item;
+      const key = id.toLowerCase();
+      if (!CASE_ID.test(id) || ids.has(key) || !filename.endsWith('.md') || filename.includes('..') || filename.includes('.tmp.')
+          || /[<>:"/\\|?*\x00-\x1f]/.test(filename) || Buffer.byteLength(filename) > 255
+          || CASE_FILENAME.exec(filename)?.[1].toLowerCase() !== key
+          || /[\r\n\uFEFF]/.test(indexRow) || parseIndex(indexRow).rows[0]?.id !== key
+          || !trimWhitespace(content) || Buffer.byteLength(content) > 1024 * 1024) throw invalid;
+      ids.add(key);
+      const heading = /^#[ \t]+(E(?:-[0-9a-f]{4}|[0-9]{3}))[ \t]*:/im.exec(content.replace(/^\uFEFF/, ''));
+      if (heading && heading[1].toLowerCase() !== key) throw invalid;
+      for (const match of content.matchAll(/^- Scope:[ \t]*([^\r\n]*)/gm)) {
+        const declared = trimWhitespace(match[1]);
+        if (!validScope(declared) || (declared !== group.scope && declared !== remapScope)) throw invalid;
+      }
+    }
+  }
+}
+
+function exportPlaybook({ out, scope }) {
+  requireStore();
+  const names = findScopes(scope);
+  if (scope && !names.length) throw new Error('Requested scope does not exist.');
+  const scopes = names.map(name => {
+    const { index, cases } = readScope(name);
+    const permanent = cases.filter(item => !item.name.includes('.tmp.'));
+    const files = new Map(permanent.map(item => [item.key, item]));
+    const records = index.rows.map(row => {
+      const item = files.get(row.id);
+      if (!item) throw new Error('Missing or ambiguous case. Run agent-memory doctor.');
+      files.delete(row.id);
+      return {
+        id: row.fields[0], filename: item.name, indexRow: index.lines[row.position].replace(/\r?\n$/, ''),
+        content: readStoreFile(item.filePath),
+      };
+    });
+    if (files.size || records.length !== permanent.length) {
+      throw new Error('Unindexed or ambiguous case. Run agent-memory doctor.');
+    }
+    return { scope: name, cases: records };
+  });
+  const bundle = { format: PLAYBOOK_FORMAT, version: 1, exportedAt: new Date().toISOString(), scopes };
+  validatePlaybook(bundle);
+  atomicWrite(playbookPath(out, true), JSON.stringify(bundle, null, 2) + '\n');
+  console.log(`Exported ${scopes.reduce((count, group) => count + group.cases.length, 0)} case(s).`);
+}
+
+function normalizedCase(content) {
+  return content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+}
+
+function rewriteCase(item, id, scope) {
+  const suffix = item.filename.slice(item.id.length);
+  let content = item.content.replace(/^(- Scope:[ \t]*)[^\r\n]*?([ \t]*)$/gm,
+    (line, prefix, trailing) => prefix + scope + trailing);
+  if (id !== item.id) {
+    const bom = content.startsWith('\uFEFF') ? '\uFEFF' : '';
+    const body = content.slice(bom.length);
+    const heading = new RegExp(`^(#[ \\t]+)${item.id}(?=[ \\t]*:)`, 'im');
+    content = bom + (heading.test(body) ? body.replace(heading, `$1${id}`)
+      : `# ${id}: ${suffix.slice(1, -3)}${preferredEnding(splitLines(body))}${body}`);
+  }
+  return { filename: id === item.id ? item.filename : id + suffix, content };
+}
+
+function planImport(bundle, scope) {
+  const groups = new Map([[GLOBAL_SCOPE, []]]);
+  for (const group of bundle.scopes) {
+    const destination = scope ?? group.scope;
+    if (!groups.has(destination)) groups.set(destination, []);
+    for (const item of group.cases) groups.get(destination).push(item);
+  }
+  const actions = [];
+  const writes = [];
+  const directories = [];
+  for (const name of ['README.md', 'MEMORY_PROTOCOL.md']) {
+    const file = path.join(MEMORY_ROOT, name);
+    if (!checkedStoreEntry(file)) writes.push({ file, before: null, after: readTemplate(name) + '\n' });
+  }
+  for (const [name, items] of groups) {
+    const { indexPath, indexText, index, casesPath, cases } = readScope(name);
+    directories.push(path.dirname(indexPath), casesPath);
+    const existing = new Map();
+    const occupied = new Set(index.rows.map(row => row.id));
+    for (const file of cases) {
+      if (file.key === null) continue;
+      if (existing.has(file.key)) throw new Error('Ambiguous destination. Run agent-memory doctor.');
+      existing.set(file.key, { filename: file.name, content: readStoreFile(file.filePath) });
+      occupied.add(file.key);
+    }
+    const reserved = new Set([...occupied, ...items.map(item => item.id.toLowerCase())]);
+    let next = 0;
+    const rows = [];
+    for (const item of items) {
+      const key = item.id.toLowerCase();
+      const original = rewriteCase(item, item.id, name);
+      const current = existing.get(key);
+      let id = item.id;
+      let record = original;
+      if (current && normalizedCase(current.content) === normalizedCase(original.content)) {
+        actions.push(`skip ${name}/${id}`);
+        continue;
+      }
+      if (occupied.has(key)) {
+        // Probe in the same order in both runtimes, recognizing an earlier remap on retry.
+        const suffix = item.filename.slice(item.id.length);
+        const previous = [...existing].some(([previousKey, file]) => {
+          if (previousKey === key || !previousKey.startsWith('e-') || file.filename.slice(6) !== suffix) return false;
+          const rewritten = rewriteCase(item, canonicalId(previousKey), name);
+          return normalizedCase(file.content) === normalizedCase(rewritten.content);
+        });
+        if (previous) {
+          actions.push(`skip ${name}/${item.id}`);
+          continue;
+        }
+        id = freeCaseId(reserved, next, name);
+        reserved.add(id.toLowerCase());
+        next = Number.parseInt(id.slice(2), 16) + 1;
+        record = rewriteCase(item, id, name);
+        actions.push(`remap ${name}/${item.id} -> ${id}`);
+      } else {
+        actions.push(`add ${name}/${id}`);
+      }
+      occupied.add(id.toLowerCase());
+      existing.set(id.toLowerCase(), record);
+      const file = path.join(casesPath, record.filename);
+      writes.push({ file, before: null, after: record.content });
+      rows.push(id === item.id ? item.indexRow : item.indexRow.replace(new RegExp(item.id, 'i'), id));
+    }
+    if (rows.length || indexText === null) {
+      const base = indexText ?? (name === GLOBAL_SCOPE ? INDEX_HEADER : '# Error Index\n');
+      const ending = preferredEnding(index.lines);
+      const separator = rows.length && base.replace(/^\uFEFF/, '') && !base.endsWith('\n') ? ending : '';
+      const after = base + separator + rows.map(row => row + ending).join('');
+      writes.push({ file: indexPath, before: indexText, after });
+    }
+  }
+  return { actions, directories, writes };
+}
+
+function applyImport(bundle, scope) {
+  const created = [];
+  function ensureDirectory(directory) {
+    if (checkedStoreEntry(directory, true)) return;
+    try {
+      fs.mkdirSync(directory);
+      created.push(directory);
+    } catch (error) {
+      if (error.code !== 'EEXIST' || !checkedStoreEntry(directory, true)) throw error;
+    }
+  }
+  try {
+    ensureDirectory(MEMORY_ROOT);
+    ensureDirectory(path.dirname(PROMOTION_LOCK));
+    return withStoreLock(() => {
+      const plan = planImport(bundle, scope);
+      const applied = [];
+      try {
+        for (const directory of plan.directories) ensureDirectory(directory);
+        for (const change of plan.writes) {
+          const { file, before, after } = change;
+          requireStoreContent(file, before);
+          if (!atomicWrite(file, after, { store: true, createOnly: before === null })) throw new Error(STORE_CHANGED);
+          applied.push(change);
+        }
+      } catch (error) {
+        let incomplete = false;
+        for (const { file, before, after } of applied.reverse()) {
+          try {
+            if (before === null) removeStoreFile(file, after);
+            else {
+              requireStoreContent(file, after);
+              atomicWrite(file, before, { store: true });
+            }
+          } catch {
+            incomplete = true;
+          }
+        }
+        const recovery = incomplete ? ' Recovery incomplete. Run agent-memory doctor.' : ' Changes rolled back.';
+        throw new Error('Import failed.' + recovery, { cause: error });
+      }
+      return plan.actions;
+    });
+  } catch (error) {
+    for (const directory of created.reverse()) {
+      try {
+        if (checkedStoreEntry(directory, true)) fs.rmdirSync(directory);
+      } catch {
+        // A concurrent writer may now own files here. Never remove a non-empty directory.
+      }
+    }
+    throw error;
+  }
+}
+
+function importPlaybook({ operands: [raw], scope, dryRun }) {
+  const file = playbookPath(raw);
+  let bundle;
+  try {
+    bundle = JSON.parse(readUtf8(file, 'playbook'));
+  } catch {
+    throw new Error(INVALID_BUNDLE);
+  }
+  validatePlaybook(bundle, scope);
+  const actions = dryRun ? planImport(bundle, scope).actions : applyImport(bundle, scope);
+  if (dryRun) for (const action of actions) console.log(action);
+  const count = verb => actions.filter(action => action.startsWith(verb)).length;
+  console.log(`${dryRun ? 'Dry run' : 'Imported'}: added=${count('add')} remapped=${count('remap')} skipped=${count('skip')}`);
 }
 
 function printHelp() {
   console.log(`Usage:
   agent-memory init
   agent-memory sync [--path <config-file>] [--create-dirs]
-  agent-memory status [--path <config-file>]
-  agent-memory list [--scope <scope>]
-  agent-memory search <query> [--scope <scope>]
-  agent-memory doctor [--path <config-file>]
+  agent-memory status [--path <config-file>] [--json]
+  agent-memory list [--scope <scope>] [--json]
+  agent-memory search <query> [--scope <scope>] [--json]
+  agent-memory doctor [--path <config-file>] [--json]
+  agent-memory backup [--init] [--message <msg>] [--no-commit]
+  agent-memory export --out <file> [--scope <scope>]
+  agent-memory import <file> [--scope <scope>] [--dry-run]
   agent-memory promote <project-slug> <ID>
   agent-memory uninstall [--path <config-file>] [--purge]
-  agent-memory help | --help | -h`);
+  agent-memory help | --help | -h
+
+Optional hook targets: ~/.agent-memory/config.json (extraPaths array).`);
+}
+
+function printResult({ json }, result, renderText) {
+  if (json) console.log(JSON.stringify(result, null, 2));
+  else renderText(result);
 }
 
 function run(options) {
@@ -796,16 +1193,28 @@ function run(options) {
       syncHooks(options);
       break;
     case 'status':
-      showStatus(options);
+      printResult(options, gatherStatus(options), printStatus);
       break;
     case 'list':
-      listCases(options);
+      printResult(options, gatherList(options), printList);
       break;
     case 'search':
-      searchCases(options);
+      printResult(options, gatherSearch(options), printSearch);
       break;
-    case 'doctor':
-      return doctor(options);
+    case 'doctor': {
+      const result = gatherDoctor(options);
+      printResult(options, result, printDoctor);
+      return result.ok ? 0 : 1;
+    }
+    case 'backup':
+      backup(options);
+      break;
+    case 'export':
+      exportPlaybook(options);
+      break;
+    case 'import':
+      importPlaybook(options);
+      break;
     case 'promote':
       promote(options);
       break;
@@ -827,6 +1236,12 @@ try {
     process.exitCode = 2;
   }
 } catch (error) {
-  console.error(`agent-memory: ${error.message}`);
+  let message = error.message;
+  if (['backup', 'export', 'import'].includes(process.argv[2])) {
+    if (message.startsWith('Refusing symlink or junction')) message = 'Refusing symlink or junction in memory store.';
+    else if (message.startsWith('Expected a ')) message = 'Unsafe entry in memory store.';
+    else if (error.code) message = 'Cannot access memory store or playbook file.';
+  }
+  console.error(`agent-memory: ${message}`);
   process.exitCode = 1;
 }

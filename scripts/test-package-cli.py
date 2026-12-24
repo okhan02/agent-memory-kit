@@ -1,10 +1,13 @@
 import argparse
 import errno
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -279,7 +282,9 @@ def test_maintenance_cli(implementation):
             help_text = run(*args)
             for option in (
                 "init", "sync", "status", "list", "search", "doctor", "promote", "uninstall",
-                "help", "--path", "--scope", "--create-dirs", "--purge",
+                "help", "--path", "--scope", "--create-dirs", "--purge", "--json",
+                "~/.agent-memory/config.json", "backup", "--init", "--message", "--no-commit",
+                "export", "--out", "import", "--dry-run",
             ):
                 assert option in help_text, (option, help_text)
         assert run("list").strip() == "No scopes found."
@@ -441,17 +446,418 @@ def test_maintenance_cli(implementation):
     return results
 
 
+def test_json_and_registry(implementation):
+    results = []
+    with TemporaryDirectory(prefix="agent structured ") as directory:
+        home = Path(directory)
+        memory = home / ".agent-memory"
+        env = isolated_env(home)
+        escaped_home = json.dumps(str(home), ensure_ascii=False)[1:-1]
+
+        def run(*args, code=0):
+            result = subprocess.run(
+                [*COMMANDS[implementation], *args], cwd=home, env=env, capture_output=True,
+            )
+            stdout = result.stdout.decode("utf-8")
+            stderr = result.stderr.decode("utf-8").replace("\r\n", "\n")
+            if "--json" not in args:
+                stdout = stdout.replace("\r\n", "\n")
+            assert result.returncode == code, (implementation, args, result.returncode, stdout, stderr)
+            results.append((stdout.replace(escaped_home, "<HOME>").replace(str(home), "<HOME>"),
+                            stderr.replace(str(home), "<HOME>"), code))
+            return stdout, stderr
+
+        def document(*args, expected, code=0):
+            stdout, stderr = run(*args, "--json", code=code)
+            assert stderr == "", (args, stderr)
+            assert json.loads(stdout) == expected, (args, stdout, expected)
+            assert stdout == json.dumps(expected, indent=2, ensure_ascii=False) + "\n", (args, stdout)
+
+        store = {"storePath": str(memory)}
+        document("status", expected={"storeExists": False, **store, "scopes": [], "targets": []})
+        document("list", expected={"storeExists": False, "scopeFilter": None, "scopes": []})
+        document("search", "MiSs", expected={"query": "MiSs", "scopeFilter": None, "matches": []})
+        stdout, stderr = run("init", "--json", code=2)
+        assert not stdout and "Invalid usage" in stderr
+        assert not memory.exists()
+        run("init")
+
+        config = memory / "config.json"
+        hook = home / "custom" / "règles_日本語.md"
+        hook.parent.mkdir()
+        hook.write_bytes(b"Existing rules\n")
+        config.write_text(json.dumps({"extraPaths": ["~/custom/règles_日本語.md", str(hook)]}), encoding="utf-8")
+        stdout, _ = run("sync", "--path", str(hook))
+        synced = [line for line in stdout.splitlines() if line.startswith("Synced hook:")]
+        assert synced == [f"Synced hook: {hook}"], stdout
+        assert b"<!-- AGENT-MEMORY:START -->" in hook.read_bytes()
+
+        index = memory / "_global/index.md"
+        index.write_bytes(
+            "  E001 | mystery | Legacy résumé  \r\nE-0abc | cli:example | key | Symptom\n".encode("utf-8")
+        )
+        cases = memory / "_global/cases"
+        (cases / "E001-legacy.md").write_text("Legacy body\n", encoding="utf-8")
+        (cases / "E-0abc-example.md").write_text("Unicode résumé\n", encoding="utf-8")
+        scope_count = [{"scope": "_global", "caseCount": 2}]
+        document("status", "--path", str(hook), expected={
+            "storeExists": True, **store, "scopes": scope_count,
+            "targets": [{"path": str(hook), "status": "hooked"}],
+        })
+        document("list", "--scope=_global", expected={
+            "storeExists": True, "scopeFilter": "_global", "scopes": [{
+                "scope": "_global", "entries": [
+                    {"id": "E001", "tool": None, "keywords": "mystery", "symptom": "Legacy résumé",
+                     "raw": "  E001 | mystery | Legacy résumé  "},
+                    {"id": "E-0abc", "tool": "cli:example", "keywords": "key", "symptom": "Symptom",
+                     "raw": "E-0abc | cli:example | key | Symptom"},
+                ],
+            }],
+        })
+        document("search", "RÉSUMÉ", "--scope", "_global", expected={
+            "query": "RÉSUMÉ", "scopeFilter": "_global", "matches": [
+                {"scope": "_global", "id": "E001", "source": "index", "file": None,
+                 "summary": "E001 | mystery | Legacy résumé"},
+                {"scope": "_global", "id": "E-0abc", "source": "index", "file": None,
+                 "summary": "E-0abc | cli:example | key | Symptom"},
+            ],
+        })
+        document("doctor", expected={**store, "ok": True, "issueCount": 0, "issues": []})
+        marker_issue = {"type": "malformed_hook", "message": f"Malformed hook markers in {hook}"}
+        token_issue = {"type": "redaction", "message": "Potential unredacted token in _global/cases/E001-legacy.md:2"}
+        secret = "sk-TESTFIXTUREONLY1234"
+        legacy = cases / "E001-legacy.md"
+        legacy.write_text(f"Legacy body\n{secret}\n", encoding="utf-8")
+        previous_hook = hook.read_bytes()
+        hook.write_bytes(b"<!-- AGENT-MEMORY:START -->\n")
+        document("doctor", expected={**store, "ok": False, "issueCount": 2,
+                                     "issues": [token_issue, marker_issue]}, code=1)
+        legacy.write_text("Legacy body\n", encoding="utf-8")
+        hook.write_bytes(previous_hook)
+
+        orphan = cases / "unindexed.md"
+        orphan.write_text("Fallback only\n", encoding="utf-8")
+        document("search", "Fallback", expected={"query": "Fallback", "scopeFilter": None, "matches": [
+            {"scope": "_global", "id": None, "source": "case", "file": orphan.name,
+             "summary": "Case file: unindexed.md"},
+        ]})
+        orphan.write_bytes(b"\xff")
+        stdout, stderr = run("search", "Legacy", "--json", code=1)
+        assert stdout == "" and "Invalid UTF-8" in stderr
+        orphan.unlink()
+
+        run("uninstall")
+        assert hook.read_bytes() == b"Existing rules\n"
+        document("status", expected={
+            "storeExists": True, **store, "scopes": scope_count,
+            "targets": [{"path": str(hook), "status": "plain"}],
+        })
+
+        def reject_registry(message_fragment):
+            for args in (("status", "--json"), ("sync",), ("uninstall", "--purge")):
+                stdout, stderr = run(*args, code=1)
+                assert not stdout and message_fragment in stderr, (args, stdout, stderr)
+                assert config.exists() and hook.read_bytes() == b"Existing rules\n"
+            stdout, stderr = run("doctor", "--json", code=1)
+            assert not stderr
+            payload = json.loads(stdout)
+            assert payload["ok"] is False and payload["issueCount"] == len(payload["issues"]) == 1
+            assert payload["issues"][0]["type"] == "config_error"
+            assert message_fragment in payload["issues"][0]["message"]
+
+        for invalid in ("{", '{"extraPaths": [NaN]}'):
+            config.write_text(invalid, encoding="utf-8")
+            reject_registry("Invalid JSON in config.json")
+        for invalid in ('[]', '{"extraPaths": [1]}', '{"extraPaths": [""]}', '{"extraPaths": [], "other": true}'):
+            config.write_text(invalid, encoding="utf-8")
+            reject_registry("Invalid config.json schema")
+        config.write_text('{"extraPaths": ["~/.agent-memory/_global/index.md"]}', encoding="utf-8")
+        reject_registry("Refusing hook target inside the memory store")
+
+        config.unlink()
+        external = home / "external.json"
+        external.write_text('{"extraPaths": []}', encoding="utf-8")
+        try:
+            config.symlink_to(external)
+        except (OSError, NotImplementedError) as error:
+            if not isinstance(error, NotImplementedError) and getattr(error, "winerror", None) != 1314 and (
+                error.errno not in (errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP)
+            ):
+                raise
+        else:
+            reject_registry("Refusing symlink or junction in the memory store")
+            config.unlink()
+            alias = home / "alias.md"
+            alias.symlink_to(hook)
+            config.write_text(json.dumps({"extraPaths": [str(alias), str(hook)]}), encoding="utf-8")
+            stdout, _ = run("sync")
+            assert [line for line in stdout.splitlines() if line.startswith("Synced hook:")] == [
+                f"Synced hook: {alias}"
+            ]
+            document("status", expected={
+                "storeExists": True, **store, "scopes": scope_count,
+                "targets": [{"path": str(alias), "status": "hooked"}],
+            })
+            stdout, _ = run("uninstall")
+            assert stdout.splitlines() == [f"Removed hook from: {alias}"]
+            assert alias.is_symlink() and hook.read_bytes() == b"Existing rules\n"
+            alias.unlink()
+            alias.symlink_to(index)
+            reject_registry("Refusing hook target inside the memory store")
+        assert external.read_bytes() == b'{"extraPaths": []}'
+
+    print(f"{implementation} JSON and registry CLI tests passed")
+    return results
+
+
+def test_backup_and_playbooks(implementation):
+    results = []
+    with TemporaryDirectory(prefix="agent playbook ") as directory:
+        root = Path(directory)
+        source = root / "source"
+        destination = root / "destination"
+        source.mkdir()
+        destination.mkdir()
+        store = source / ".agent-memory"
+        restored = destination / ".agent-memory"
+        bundle = root / "memory bundle.json"
+        scoped = root / "scoped.json"
+
+        def environment(home):
+            env = {key: value for key, value in isolated_env(home).items() if not key.upper().startswith("GIT_")}
+            env.update(
+                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(home),
+                GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
+                GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test",
+            )
+            return env
+
+        def git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=store, env=environment(source), check=True,
+                capture_output=True, text=True, encoding="utf-8",
+            ).stdout.strip()
+
+        def run(home, *args, code=0):
+            result = subprocess.run(
+                [*COMMANDS[implementation], *args], cwd=home, env=environment(home),
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            stdout = result.stdout.replace(str(root), "<ROOT>")
+            stderr = result.stderr.replace(str(root), "<ROOT>")
+            label = tuple(arg.replace(str(root), "<ROOT>") for arg in args)
+            results.append((label, result.returncode, stdout, stderr))
+            assert result.returncode == code, (implementation, args, result.returncode, stdout, stderr)
+            if code:
+                assert not stdout and stderr.strip(), (args, stdout, stderr)
+                return stderr
+            assert not stderr, (args, stderr)
+            return stdout
+
+        def snapshot(home):
+            return {
+                item.relative_to(home): item.read_bytes() if item.is_file() else None
+                for item in home.rglob("*")
+            }
+
+        run(source, "backup", "--init", code=1)
+        run(source, "export", "--out", str(bundle), code=1)
+        assert not store.exists() and not bundle.exists()
+        for args in (("export",), ("import",), ("backup", "--message"), ("import", "x", "--json")):
+            run(source, *args, code=2)
+        run(source, "init")
+        # Use an absolute runtime path so only Git is absent from the child PATH.
+        runtime, *arguments = COMMANDS[implementation]
+        unavailable = subprocess.run(
+            [shutil.which(runtime), *arguments, "backup", "--init"], cwd=source,
+            env={**environment(source), "PATH": str(source)}, capture_output=True, text=True, encoding="utf-8",
+        )
+        assert unavailable.returncode == 1 and not unavailable.stdout
+        assert unavailable.stderr == "agent-memory: Git unavailable. Install git and check PATH.\n", unavailable.stderr
+        assert "--init" in run(source, "backup", code=1)
+        assert not (store / ".git").exists()
+
+        global_case = {
+            "id": "E001", "filename": "E001-legacy.md", "indexRow": "E001 | legacy | First example",
+            "content": "# E001: First example\n- Scope: _global\n",
+        }
+        project_case = {
+            "id": "E-abcd", "filename": "E-abcd-demo.md", "indexRow": "E-abcd | tool | café | Second example",
+            "content": "# E-abcd: Second example\r\n- Scope: project-a\r\n## Fix\r\nRésumé.\r\n",
+        }
+        scopes = [{"scope": "_global", "cases": [global_case]}, {"scope": "project-a", "cases": [project_case]}]
+        for group in scopes:
+            target = store / group["scope"]
+            case = group["cases"][0]
+            (target / "cases").mkdir(parents=True, exist_ok=True)
+            (target / "cases" / case["filename"]).write_bytes(case["content"].encode())
+            (target / "index.md").write_bytes(("# Index\r\n" + case["indexRow"]).encode())
+        (store / "config.json").write_bytes(b'{"extraPaths": ["~/private.md"]}')
+        for name in ("test.lock", "scratch.tmp", "scratch.tmp.1"):
+            (store / name).write_bytes(b"transient")
+
+        link = store / "project-a" / "linked.md"
+        outside = root / "outside.md"
+        outside.write_bytes(b"outside sentinel\n")
+        try:
+            link.symlink_to(outside)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EPERM) and getattr(error, "winerror", None) != 1314:
+                raise
+            print(f"{implementation} backup and export symlink checks skipped: {error}")
+        else:
+            run(source, "backup", "--init", code=1)
+            assert not (store / ".git").exists()
+            link.unlink()
+            bundle.symlink_to(outside)
+            run(source, "export", "--out", str(bundle), code=1)
+            assert bundle.is_symlink() and outside.read_bytes() == b"outside sentinel\n"
+            bundle.unlink()
+
+        assert run(source, "backup", "--init") == "Backup committed.\n"
+        assert (store / ".git").is_dir()
+        assert (store / ".gitignore").read_text(encoding="utf-8").splitlines() == [
+            "*.lock", ".promote.lock/", "*.tmp", "*.tmp.*",
+        ]
+        assert git("log", "-1", "--format=%s") == "backup: agent-memory snapshot"
+        assert git("show", "HEAD:project-a/index.md").splitlines()[-1] == project_case["indexRow"]
+        assert not git("remote") and not git("status", "--porcelain")
+        assert not {"test.lock", "scratch.tmp", "scratch.tmp.1"}.intersection(git("ls-files").splitlines())
+        assert run(source, "backup") == "Nothing to back up.\n"
+        (store / "notes.md").write_bytes(b"additional snapshot\n")
+        assert run(source, "backup", "--no-commit") == "Backup staged.\n"
+        assert git("rev-list", "--count", "HEAD") == "1"
+        assert git("diff", "--cached", "--name-only") == "notes.md"
+        assert run(source, "backup", "--message", "Fixture snapshot") == "Backup committed.\n"
+        assert git("log", "-1", "--format=%s") == "Fixture snapshot"
+        assert git("rev-list", "--count", "HEAD") == "2"
+
+        run(source, "export", "--out", str(bundle), "--scope", "missing", code=1)
+        assert not bundle.exists()
+        assert run(source, "export", "--out", str(bundle)) == "Exported 2 case(s).\n"
+        data = json.loads(bundle.read_bytes())
+        timestamp = data["exportedAt"]
+        assert bundle.read_bytes() == (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
+        results.append(("bundle", bundle.read_bytes().replace(timestamp.encode(), b"<UTC>")))
+        assert datetime.fromisoformat(timestamp.replace("Z", "+00:00")).utcoffset() == timedelta(0)
+        assert data == {"format": "agent-memory-playbook", "version": 1, "exportedAt": timestamp, "scopes": scopes}
+        assert run(source, "export", "--scope=project-a", "--out", str(scoped)) == "Exported 1 case(s).\n"
+        assert json.loads(scoped.read_bytes())["scopes"] == scopes[1:]
+
+        # Invalid late entries must not install earlier valid scopes or initialize the store.
+        invalid = root / "invalid.json"
+        invalid.write_bytes(b"{")
+        run(destination, "import", str(invalid), code=1)
+        assert not restored.exists()
+        for bad in (
+            {"format": "wrong"}, {"version": True}, {"version": 2}, {"scopes": {}},
+            {"scopes": [scopes[0], {"scope": "../escape", "cases": [project_case]}]},
+        ):
+            invalid.write_text(json.dumps({**data, **bad}), encoding="utf-8")
+            run(destination, "import", str(invalid), code=1)
+            assert not restored.exists()
+        for changes in (
+            {"filename": "../escape.md"}, {"filename": "E-abcd-..\\escape.md"},
+            {"filename": "E-abcd-demo.txt"}, {"filename": "E-1234-mismatch.md"},
+            {"indexRow": "E001 | wrong | ID"}, {"indexRow": project_case["indexRow"] + "\nE002 | fake | row"},
+            {"content": False}, {"content": "x" * (1024 * 1024 + 1)},
+            {"content": project_case["content"].replace("project-a", "_global")},
+        ):
+            bad_group = {"scope": "project-a", "cases": [{**project_case, **changes}]}
+            invalid.write_text(json.dumps({**data, "scopes": [scopes[0], bad_group]}), encoding="utf-8")
+            run(destination, "import", str(invalid), code=1)
+            assert not restored.exists() and not (destination / "escape.md").exists()
+
+        assert run(destination, "import", str(bundle), "--dry-run") == (
+            "add _global/E001\nadd project-a/E-abcd\nDry run: added=2 remapped=0 skipped=0\n"
+        )
+        assert not restored.exists()
+        assert run(destination, "import", str(bundle)) == "Imported: added=2 remapped=0 skipped=0\n"
+        for group in scopes:
+            target = restored / group["scope"]
+            case = group["cases"][0]
+            assert (target / "cases" / case["filename"]).read_bytes() == case["content"].encode()
+            assert case["indexRow"] in (target / "index.md").read_text(encoding="utf-8").splitlines()
+        assert not (restored / "config.json").exists()
+        before = snapshot(destination)
+        assert run(destination, "import", str(scoped), "--dry-run") == (
+            "skip project-a/E-abcd\nDry run: added=0 remapped=0 skipped=1\n"
+        )
+        run(destination, "import", str(invalid), code=1)
+        assert snapshot(destination) == before
+        assert run(destination, "import", str(bundle)) == "Imported: added=0 remapped=0 skipped=2\n"
+        assert snapshot(destination) == before
+
+        lock = restored / "_global/.promote.lock"
+        lock.mkdir()
+        locked = snapshot(destination)
+        run(destination, "import", str(scoped), "--scope", "new-project", code=1)
+        assert snapshot(destination) == locked
+        lock.rmdir()
+        assert run(destination, "import", str(scoped), "--scope", "new-project") == (
+            "Imported: added=1 remapped=0 skipped=0\n"
+        )
+        assert (restored / "new-project/cases/E-abcd-demo.md").is_file()
+
+        project = restored / "project-a"
+        original = project / "cases" / project_case["filename"]
+        original.write_bytes(b"# E-abcd: Existing case\n- Scope: project-a\n")
+        before = snapshot(destination)
+        assert run(destination, "import", str(scoped), "--dry-run") == (
+            "remap project-a/E-abcd -> E-0000\nDry run: added=0 remapped=1 skipped=0\n"
+        )
+        assert snapshot(destination) == before
+        assert run(destination, "import", str(scoped)) == "Imported: added=0 remapped=1 skipped=0\n"
+        assert original.read_bytes() == before[original.relative_to(destination)]
+        assert (project / "cases/E-0000-demo.md").read_bytes() == project_case["content"].replace(
+            "# E-abcd:", "# E-0000:"
+        ).encode()
+        rows = (project / "index.md").read_text(encoding="utf-8").splitlines()
+        assert rows[-2:] == [project_case["indexRow"], project_case["indexRow"].replace("E-abcd", "E-0000")]
+        assert not lock.exists() and not list(restored.rglob(".agent-memory-*.tmp"))
+        before = snapshot(destination)
+        assert run(destination, "import", str(scoped)) == "Imported: added=0 remapped=0 skipped=1\n"
+        assert snapshot(destination) == before
+
+        if os.name == "nt":
+            # Deny replacement of the last index after an earlier scope has been published.
+            extra = {"id": "E002", "filename": "E002-extra.md", "indexRow": "E002 | test | rollback",
+                     "content": "# E002: Extra\n"}
+            groups = [{"scope": name, "cases": [extra]} for name in ("_global", "project-a")]
+            invalid.write_text(json.dumps({**data, "scopes": groups}), encoding="utf-8")
+            with (project / "index.md").open("rb"):
+                assert "Changes rolled back" in run(destination, "import", str(invalid), code=1)
+            assert snapshot(destination) == before
+
+    print(f"{implementation} backup and playbook CLI tests passed")
+    return results
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("implementation", nargs="?", choices=("node", "python"))
     selected = parser.parse_args().implementation
     parity = []
+    structured_parity = []
+    portability_parity = []
     for implementation in (selected,) if selected else ("node", "python"):
         test_cli(implementation)
         parity.append(test_maintenance_cli(implementation))
+        structured_parity.append(test_json_and_registry(implementation))
+        portability_parity.append(test_backup_and_playbooks(implementation))
     if len(parity) == 2:
         node, python = parity
         assert len(node) == len(python)
         for node_result, python_result in zip(node, python):
             assert node_result == python_result, (node_result, python_result)
         print("Node and Python maintenance CLI output parity passed")
+        node, python = structured_parity
+        assert len(node) == len(python)
+        for node_result, python_result in zip(node, python):
+            assert node_result == python_result, (node_result, python_result)
+        print("Node and Python JSON and registry CLI output parity passed")
+        node, python = portability_parity
+        assert len(node) == len(python)
+        for node_result, python_result in zip(node, python):
+            assert node_result == python_result, (node_result, python_result)
+        print("Node and Python backup and playbook CLI output parity passed")

@@ -38,13 +38,42 @@ for p in "${EXTRA_PATHS[@]+"${EXTRA_PATHS[@]}"}"; do
 done
 
 fetch_tmp="$(mktemp -d)"
-trap 'rm -rf "$fetch_tmp"' EXIT
+staged=""
+cleanup() {
+  if [[ -n "$staged" ]]; then rm -f -- "$staged"; fi
+  rm -rf -- "$fetch_tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+stage_output() {
+  local dest="$1"
+  shift
+  if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
+    echo "Refusing to replace a link or non-file: $dest" >&2
+    return 1
+  fi
+  staged="$(mktemp "$(dirname -- "$dest")/.agent-memory.tmp.XXXXXXXX")"
+  "$@" > "$staged"
+}
+
+publish_output() {
+  local dest="$1"
+  local mode
+  if [[ -f "$dest" ]]; then
+    mode="$(stat -c '%a' "$dest" 2>/dev/null || stat -f '%Lp' "$dest")"
+    chmod "$mode" "$staged"
+  fi
+  mv -f -- "$staged" "$dest"
+  staged=""
+}
 
 fetch_template() {
   local name="$1"
   local dest="$2"
-  [[ -f "$dest" ]] && return 0
-  curl -fsSL "${RAW_BASE}/templates/${name}" -o "$dest"
+  if [[ -f "$dest" && "${3:-}" != refresh ]]; then return 0; fi
+  stage_output "$dest" curl -fsSL "${RAW_BASE}/templates/${name}"
+  publish_output "$dest"
 }
 
 init_store() {
@@ -52,7 +81,8 @@ init_store() {
   fetch_template "README.md" "${MEM_ROOT}/README.md"
   fetch_template "MEMORY_PROTOCOL.md" "${MEM_ROOT}/MEMORY_PROTOCOL.md"
   if [[ ! -f "${MEM_ROOT}/_global/index.md" ]]; then
-    printf '# Global Error Index\n# Format: ID | Tool/Code | Keywords | Short Symptom\n' > "${MEM_ROOT}/_global/index.md"
+    stage_output "${MEM_ROOT}/_global/index.md" printf '# Global Error Index\n# Format: ID | Tool/Code | Keywords | Short Symptom\n'
+    publish_output "${MEM_ROOT}/_global/index.md"
   fi
 }
 
@@ -130,10 +160,9 @@ render_hook_file() {
 
 sync_all() {
   init_store
-  curl -fsSL "${RAW_BASE}/templates/README.md" -o "${MEM_ROOT}/README.md"
-  curl -fsSL "${RAW_BASE}/templates/MEMORY_PROTOCOL.md" -o "${MEM_ROOT}/MEMORY_PROTOCOL.md"
+  fetch_template "README.md" "${MEM_ROOT}/README.md" refresh
+  fetch_template "MEMORY_PROTOCOL.md" "${MEM_ROOT}/MEMORY_PROTOCOL.md" refresh
   local hook_file="${fetch_tmp}/hook-block.md"
-  local rendered="${fetch_tmp}/rendered.md"
   curl -fsSL "${RAW_BASE}/templates/hook-block.md" -o "$hook_file"
   for target in "${TARGETS[@]}"; do
     local dir
@@ -141,20 +170,28 @@ sync_all() {
     if [[ ! -d "$dir" ]]; then
       if [[ "$CREATE_DIRS" -eq 1 ]]; then mkdir -p "$dir"; else continue; fi
     fi
-    render_hook_file "$target" "$hook_file" > "$rendered"
-    cat "$rendered" > "$target"
+    stage_output "$target" render_hook_file "$target" "$hook_file"
+    publish_output "$target"
     echo "Synced hook: $target"
   done
 }
 
 uninstall_all() {
-  local rendered="${fetch_tmp}/rendered.md"
+  local comparison
   for target in "${TARGETS[@]}"; do
     [[ -f "$target" ]] || continue
-    render_hook_file "$target" "" > "$rendered"
-    if ! cmp -s "$rendered" "$target"; then
-      cat "$rendered" > "$target"
+    stage_output "$target" render_hook_file "$target" ""
+    comparison=0
+    cmp -s "$staged" "$target" || comparison=$?
+    if [[ $comparison -eq 0 ]]; then
+      rm -f -- "$staged"
+      staged=""
+    elif [[ $comparison -eq 1 ]]; then
+      publish_output "$target"
       echo "Removed hook from: $target"
+    else
+      echo "Could not compare hook file: $target" >&2
+      return 1
     fi
   done
   if [[ "$PURGE" -eq 1 && -d "$MEM_ROOT" ]]; then
