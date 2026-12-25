@@ -744,6 +744,49 @@ def test_backup_and_playbooks(implementation):
         assert run(source, "export", "--scope=project-a", "--out", str(scoped)) == "Exported 1 case(s).\n"
         assert json.loads(scoped.read_bytes())["scopes"] == scopes[1:]
 
+        unsafe_path = "agent-memory: Unsafe or inaccessible playbook path.\n"
+        inside_store = store / "inside.json"
+        assert run(source, "export", "--out", str(inside_store), code=1) == unsafe_path
+        assert not inside_store.exists()
+        inside_store.write_bytes(bundle.read_bytes())
+        assert run(source, "import", str(inside_store), code=1) == unsafe_path
+
+        def make_playbook_link(link, target, *, directory=False):
+            try:
+                link.symlink_to(target, target_is_directory=directory)
+            except (NotImplementedError, OSError) as error:
+                if isinstance(error, OSError) and (
+                    error.errno not in (errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP)
+                    and getattr(error, "winerror", None) not in (50, 1314)
+                ):
+                    raise
+                print(f"{implementation} playbook symlink check skipped for {link.name}: {error}")
+                return False
+            return True
+
+        linked_bundle = root / "linked bundle.json"
+        if make_playbook_link(linked_bundle, bundle):
+            assert run(source, "export", "--out", str(linked_bundle), code=1) == unsafe_path
+            assert run(destination, "import", str(linked_bundle), code=1) == unsafe_path
+            assert linked_bundle.is_symlink() and json.loads(bundle.read_bytes()) == data
+
+        store_alias = root / "store alias"
+        if make_playbook_link(store_alias, store, directory=True):
+            assert run(source, "export", "--out", str(store_alias / "new.json"), code=1) == unsafe_path
+            assert not (store / "new.json").exists()
+            assert run(source, "import", str(store_alias / inside_store.name), code=1) == unsafe_path
+        inside_store.unlink()
+        assert not restored.exists()
+
+        import_bundle = bundle
+        bundle_dir = root / "bundles"
+        bundle_dir.mkdir()
+        parent_alias = root / "bundle directory alias"
+        if make_playbook_link(parent_alias, bundle_dir, directory=True):
+            import_bundle = parent_alias / bundle.name
+            assert run(source, "export", "--out", str(import_bundle)) == "Exported 2 case(s).\n"
+            assert json.loads((bundle_dir / bundle.name).read_bytes())["scopes"] == scopes
+
         # Invalid late entries must not install earlier valid scopes or initialize the store.
         invalid = root / "invalid.json"
         invalid.write_bytes(b"{")
@@ -772,7 +815,7 @@ def test_backup_and_playbooks(implementation):
             "add _global/E001\nadd project-a/E-abcd\nDry run: added=2 remapped=0 skipped=0\n"
         )
         assert not restored.exists()
-        assert run(destination, "import", str(bundle)) == "Imported: added=2 remapped=0 skipped=0\n"
+        assert run(destination, "import", str(import_bundle)) == "Imported: added=2 remapped=0 skipped=0\n"
         for group in scopes:
             target = restored / group["scope"]
             case = group["cases"][0]

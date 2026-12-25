@@ -188,6 +188,20 @@ def registry_paths(memory_root: Path) -> list[Path]:
     return [expand_user_path(value, memory_root.parent) for value in config["extraPaths"]]
 
 
+def resolves_inside_store(resolved_store: Path, store_info: os.stat_result | None, candidate: Path) -> bool:
+    if candidate.is_relative_to(resolved_store):
+        return True
+    if store_info is not None:
+        # Catch aliases on case-insensitive filesystems even when resolution preserves spelling.
+        for ancestor in (candidate, *candidate.parents):
+            try:
+                if os.path.samestat(store_info, ancestor.stat()):
+                    return True
+            except FileNotFoundError:
+                continue
+    return False
+
+
 def resolved_hook_targets(
     memory_root: Path, targets: list[Path], report=None, *, for_mutation: bool = False,
 ) -> dict[Path, Path]:
@@ -196,19 +210,6 @@ def resolved_hook_targets(
         store_info = resolved_store.stat()
     except FileNotFoundError:
         store_info = None
-
-    def points_inside_store(candidate: Path) -> bool:
-        if candidate.is_relative_to(resolved_store):
-            return True
-        if store_info is not None:
-            # Catch aliases on case-insensitive filesystems even when resolution preserves spelling.
-            for ancestor in (candidate, *candidate.parents):
-                try:
-                    if os.path.samestat(store_info, ancestor.stat()):
-                        return True
-                except FileNotFoundError:
-                    continue
-        return False
 
     try:
         registered = dict.fromkeys(registry_paths(memory_root))
@@ -225,8 +226,8 @@ def resolved_hook_targets(
             resolved = file_path.resolve()
             if (
                 absolute.is_relative_to(memory_root)
-                or points_inside_store(resolved)
-                or points_inside_store(file_path.parent.resolve())
+                or resolves_inside_store(resolved_store, store_info, resolved)
+                or resolves_inside_store(resolved_store, store_info, file_path.parent.resolve())
             ):
                 origin = " from config.json" if file_path in registered else ""
                 raise OSError(f"Refusing hook target inside the memory store{origin}: {file_path}")
@@ -862,19 +863,32 @@ INVALID_BUNDLE = "Invalid or unsafe playbook. Check format, scopes, case IDs, fi
 def playbook_path(root: Path, raw: str, *, output: bool = False) -> Path:
     path = expand_user_path(raw, root.parent)
     unsafe = OSError("Unsafe or inaccessible playbook path.")
-    if output and path.is_relative_to(root):
+    if path.is_relative_to(root) or path.parent == path:
         raise unsafe
-    for part in (*reversed(path.parents), path):
-        try:
-            info = part.lstat()
-        except FileNotFoundError:
-            if output and part == path:
-                continue
-            raise unsafe from None
-        expected = stat.S_ISREG if part == path else stat.S_ISDIR
-        if is_link(info) or not expected(info.st_mode):
+    try:
+        # Resolve ancestors first and keep the leaf intact for the no-follow check.
+        parent = path.parent.resolve(strict=True)
+        if not stat.S_ISDIR(parent.lstat().st_mode):
             raise unsafe
-    return path
+        target = parent / path.name
+        resolved_root = root.resolve()
+        try:
+            root_info = resolved_root.stat()
+        except FileNotFoundError:
+            root_info = None
+        if resolves_inside_store(resolved_root, root_info, parent):
+            raise unsafe
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            if output:
+                return target
+            raise unsafe
+        if is_link(info) or not stat.S_ISREG(info.st_mode):
+            raise unsafe
+        return target
+    except (OSError, RuntimeError, ValueError):
+        raise unsafe from None
 
 
 def validate_playbook(bundle: dict, remap_scope: str | None = None) -> None:

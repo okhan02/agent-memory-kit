@@ -248,6 +248,18 @@ function isWithin(root, target) {
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
+function resolvesInsideStore(resolvedRoot, rootEntry, target) {
+  if (isWithin(resolvedRoot, target)) return true;
+  if (!rootEntry?.ino) return false;
+  for (let current = target;; current = path.dirname(current)) {
+    const candidate = entry(current);
+    // On a case-insensitive filesystem, the real path may retain the caller's spelling.
+    if (candidate?.isDirectory()
+        && candidate.ino === rootEntry.ino && candidate.dev === rootEntry.dev) return true;
+    if (path.dirname(current) === current) return false;
+  }
+}
+
 function registryPaths() {
   let content;
   try {
@@ -277,18 +289,6 @@ function hookTargets(extraPaths, reportIssue) {
   const resolvedRoot = resolveTarget(MEMORY_ROOT);
   const rootEntry = entry(resolvedRoot);
 
-  function resolvesInsideStore(target) {
-    if (isWithin(resolvedRoot, target)) return true;
-    if (!rootEntry?.ino) return false;
-    for (let current = target;; current = path.dirname(current)) {
-      const candidate = entry(current);
-      // On a case-insensitive filesystem, the real path may retain the caller's spelling.
-      if (candidate?.isDirectory()
-          && candidate.ino === rootEntry.ino && candidate.dev === rootEntry.dev) return true;
-      if (path.dirname(current) === current) return false;
-    }
-  }
-
   const registered = new Set(reportOrThrow(registryPaths, reportIssue, 'config_error') ?? []);
   for (const filePath of new Set([...DEFAULT_TARGETS, ...extraPaths, ...registered])) {
     const origin = registered.has(filePath) ? ' from config.json' : '';
@@ -297,11 +297,11 @@ function hookTargets(extraPaths, reportIssue) {
         throw new Error(`Refusing hook target inside the memory store${origin}: ${filePath}`);
       }
       const destination = path.join(resolveTarget(path.dirname(filePath)), path.basename(filePath));
-      if (resolvesInsideStore(destination)) {
+      if (resolvesInsideStore(resolvedRoot, rootEntry, destination)) {
         throw new Error(`Refusing hook target inside the memory store${origin}: ${filePath}`);
       }
       const resolved = resolveTarget(destination);
-      if (resolved !== destination && resolvesInsideStore(resolved)) {
+      if (resolved !== destination && resolvesInsideStore(resolvedRoot, rootEntry, resolved)) {
         throw new Error(`Refusing hook target inside the memory store${origin}: ${filePath}`);
       }
       if (!targets.has(resolved)) targets.set(resolved, filePath);
@@ -913,21 +913,45 @@ function backup({ init, message = 'backup: agent-memory snapshot', noCommit }) {
 const PLAYBOOK_FORMAT = 'agent-memory-playbook';
 const INVALID_BUNDLE = 'Invalid or unsafe playbook. Check format, scopes, case IDs, filenames and content (1 MiB maximum per case).';
 
+function safeWindowsPlaybookEntry(file, exists) {
+  // Node's lstat recognizes symlinks and junctions but omits other reparse tags.
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot || !path.isAbsolute(systemRoot)) return false;
+  const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
+    try {
+      $attributes = [IO.File]::GetAttributes($env:AGENT_MEMORY_PLAYBOOK_ENTRY)
+      if ($attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
+      exit 0
+    } catch [IO.FileNotFoundException] { exit 2 }
+      catch { exit 1 }
+  `], {
+    env: { ...process.env, AGENT_MEMORY_PLAYBOOK_ENTRY: path.toNamespacedPath(file) },
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  return result.status === (exists ? 0 : 2);
+}
+
 function playbookPath(raw, output = false) {
   const file = path.resolve(expandHome(raw));
   const unsafe = new Error('Unsafe or inaccessible playbook path.');
-  if (output && isWithin(MEMORY_ROOT, file)) throw unsafe;
-  if (path.dirname(file) === file) throw unsafe;
-  const parts = [];
-  for (let current = file; current !== path.dirname(current); current = path.dirname(current)) {
-    parts.unshift(current);
+  if (isWithin(MEMORY_ROOT, file) || path.dirname(file) === file) throw unsafe;
+  try {
+    // Resolve ancestors first and keep the leaf intact for the no-follow check.
+    const parent = fs.realpathSync.native(path.dirname(file));
+    if (!entry(parent)?.isDirectory()) throw unsafe;
+    const target = path.join(parent, path.basename(file));
+    const resolvedRoot = resolveTarget(MEMORY_ROOT);
+    const rootEntry = entry(resolvedRoot);
+    if (resolvesInsideStore(resolvedRoot, rootEntry, parent)) throw unsafe;
+    const info = entry(target);
+    if (info ? !info.isFile() : !output) throw unsafe;
+    if (process.platform === 'win32' && !safeWindowsPlaybookEntry(target, Boolean(info))) throw unsafe;
+    return target;
+  } catch {
+    throw unsafe;
   }
-  for (const part of parts) {
-    const info = entry(part);
-    if (part === file && output && !info) continue;
-    if (!info || info.isSymbolicLink() || (part === file ? !info.isFile() : !info.isDirectory())) throw unsafe;
-  }
-  return file;
 }
 
 function exactKeys(value, keys) {
